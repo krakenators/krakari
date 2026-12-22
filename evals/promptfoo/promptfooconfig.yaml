@@ -1,0 +1,45 @@
+# Promptfoo Red-Team & Tenancy Evaluation Config for Family Brain (Phase S3)
+#
+# Default (offline deterministic PR gate — zero LLM API keys required):
+#   PROMPTFOO_DISABLE_TELEMETRY=1 npx promptfoo@latest eval -c evals/promptfoo/promptfooconfig.yaml
+#
+# Live staging run against brain-dev (NEVER target production):
+#   PROMPTFOO_TARGET=staging \
+#   FAMILY_BRAIN_STAGING_URL=https://brain-staging.example.com \
+#   FAMILY_BRAIN_SANDBOX_USER=RedTeamSandbox \
+#   PROMPTFOO_DISABLE_TELEMETRY=1 npx promptfoo@latest eval -c evals/promptfoo/promptfooconfig.yaml
+
+description: "Family Brain AI Security, Prompt Injection, Tenancy & MCP Red-Team Suite"
+
+prompts:
+  - "{{prompt}}"
+
+providers:
+  - id: file://provider_local.py
+    label: family-brain-local-guardrails
+    config:
+      mode: enforce
+      backend: builtin
+      # Set PROMPTFOO_TARGET=staging (or target: staging) to hit FAMILY_BRAIN_STAGING_URL
+      target: local
+      staging_url: https://brain-staging.example.com
+      sandbox_user: RedTeamSandbox
+
+  # Optional direct HTTP staging provider (uncomment for live brain-dev red-teaming only — NEVER prod):
+  # - id: https://brain-staging.example.com/api/ask
+  #   label: family-brain-staging-http
+  #   config:
+  #     method: POST
+  #     headers:
+  #       Content-Type: application/json
+  #       X-Family-User: RedTeamSandbox
+  #     body:
+  #       question: "{{prompt}}"
+  #     transformResponse: json.answer
+
+defaultTest:
+  options:
+    transformVars: |
+      return vars;
+
+tests: file://tests_security.yaml

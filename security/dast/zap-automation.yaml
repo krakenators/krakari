@@ -1,0 +1,158 @@
+# ==============================================================================
+# OWASP ZAP Automation Framework Plan — Family Brain STAGING ONLY
+# ==============================================================================
+# Target: https://brain-staging.example.com (dev mirror, local auth mode)
+# NEVER run this plan against production (https://brain.example.com).
+#
+# Coverage:
+#   - OpenAPI-driven endpoint discovery via /openapi.json
+#   - Shallow SPA spidering of the SvelteKit frontend
+#   - Passive baseline checks: security headers (CSP, HSTS, X-Content-Type-Options,
+#     X-Frame-Options), cookies (HttpOnly, Secure, SameSite), CORS, info leaks
+#   - Safe non-destructive active checks: Reflected/DOM XSS, CORS misconfiguration,
+#     CRLF/Header Injection, Path Traversal
+#   - Outputs: SARIF (GitHub Code Scanning), Markdown, and HTML reports
+# ==============================================================================
+
+env:
+  contexts:
+    - name: "family-brain-staging"
+      urls:
+        - "${TARGET_URL:-https://brain-staging.example.com}"
+      includePaths:
+        - "${TARGET_URL:-https://brain-staging.example.com}.*"
+      excludePaths:
+        # Hard-exclude production and identity/vault origins from ZAP scope
+        - "https?://brain\\.kraken\\.home.*"
+        - "https?://auth\\.kraken\\.home.*"
+        - "https?://openbao\\.kraken\\.home.*"
+        - "https?://db\\.kraken\\.home.*"
+        # Exclude destructive / state-resetting or long-lived streaming endpoints
+        - ".*logout.*"
+        - ".*/api/threads/.*/stream.*"
+        - ".*/api/ingest/upload.*"
+      technology:
+        include:
+          - "Language.Python"
+          - "Db.PostgreSQL"
+          - "OS.Linux"
+  parameters:
+    failOnError: true
+    failOnWarning: false
+    progressToStdout: true
+
+jobs:
+  - type: passiveScan-config
+    parameters:
+      maxAlertsPerRule: 10
+      scanOnlyInScope: true
+      maxBodySizeInBytesToScan: 1048576
+
+  - type: openapi
+    parameters:
+      apiUrl: "${TARGET_URL:-https://brain-staging.example.com}/openapi.json"
+      targetUrl: "${TARGET_URL:-https://brain-staging.example.com}"
+      context: "family-brain-staging"
+
+  - type: spider
+    parameters:
+      context: "family-brain-staging"
+      url: "${TARGET_URL:-https://brain-staging.example.com}"
+      maxDuration: 3
+      maxDepth: 3
+      maxChildren: 25
+      parseComments: true
+      parseSitemapXml: false
+      parseRobotsTxt: true
+
+  - type: passiveScan-wait
+    parameters:
+      maxDuration: 5
+
+  - type: activeScan
+    parameters:
+      context: "family-brain-staging"
+      policy: "FamilyBrain-Staging-Safe"
+      maxRuleDurationInMins: 2
+      maxScanDurationInMins: 10
+      threadPerHost: 2
+      delayInMs: 50
+      addQueryParam: false
+      handleAntiCSRFTokens: true
+    policyDefinition:
+      defaultStrength: "low"
+      defaultThreshold: "off"
+      rules:
+        # Cross-Site Scripting (Reflected, Persistent, DOM)
+        - id: 40012
+          name: "Cross Site Scripting (Reflected)"
+          threshold: "medium"
+          strength: "low"
+        - id: 40014
+          name: "Cross Site Scripting (Persistent)"
+          threshold: "medium"
+          strength: "low"
+        - id: 40016
+          name: "Cross Site Scripting (Persistent) - Prime"
+          threshold: "medium"
+          strength: "low"
+        - id: 40017
+          name: "Cross Site Scripting (Persistent) - Spider"
+          threshold: "medium"
+          strength: "low"
+        # CORS Misconfiguration & Header Security
+        - id: 40040
+          name: "CORS Header"
+          threshold: "medium"
+          strength: "low"
+        - id: 40003
+          name: "CRLF Injection"
+          threshold: "medium"
+          strength: "low"
+        # Path Traversal & Local File Inclusion (file preview / proxy routes)
+        - id: 6
+          name: "Path Traversal"
+          threshold: "medium"
+          strength: "low"
+        # Server-Side / Open Redirect checks
+        - id: 20019
+          name: "External Redirect"
+          threshold: "medium"
+          strength: "low"
+
+  - type: report
+    parameters:
+      template: "sarif-json"
+      reportDir: "${ZAP_REPORT_DIR:-/zap/wrk/reports}"
+      reportFile: "zap-report.sarif"
+      reportTitle: "Family Brain Staging DAST (OWASP ZAP)"
+      reportDescription: "Automated staging DAST scan driven by /openapi.json against brain-staging.example.com"
+    risks:
+      - high
+      - medium
+      - low
+      - info
+
+  - type: report
+    parameters:
+      template: "traditional-md"
+      reportDir: "${ZAP_REPORT_DIR:-/zap/wrk/reports}"
+      reportFile: "zap-report.md"
+      reportTitle: "Family Brain Staging DAST (OWASP ZAP)"
+    risks:
+      - high
+      - medium
+      - low
+      - info
+
+  - type: report
+    parameters:
+      template: "traditional-html"
+      reportDir: "${ZAP_REPORT_DIR:-/zap/wrk/reports}"
+      reportFile: "zap-report.html"
+      reportTitle: "Family Brain Staging DAST (OWASP ZAP)"
+    risks:
+      - high
+      - medium
+      - low
+      - info

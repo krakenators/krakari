@@ -1,0 +1,68 @@
+name: AI Security Evals & Guardrails
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "app/llm.py"
+      - "app/services/chat.py"
+      - "app/mcp_client.py"
+      - "app/guardrails.py"
+      - "evals/**"
+      - ".github/workflows/ai-security-evals.yml"
+  workflow_dispatch:
+    inputs:
+      guardrails_mode:
+        description: "Guardrail evaluation mode (enforce or log_only)"
+        required: false
+        default: "enforce"
+        type: choice
+        options:
+          - enforce
+          - log_only
+
+permissions:
+  contents: read
+
+jobs:
+  ai-security-evals:
+    name: Guardrails & Promptfoo Deterministic Security Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies & eval tooling
+        run: |
+          pip install -e ".[dev]" pyyaml
+
+      - name: Run AI guardrail & security regression tests
+        run: |
+          pytest -v tests/test_security_s3_guardrails.py tests/test_mcp_client.py tests/test_sprint_a_security.py
+
+      - name: Run deterministic Promptfoo adversarial security suite
+        env:
+          GUARDRAILS_ENABLED: "true"
+          GUARDRAILS_MODE: ${{ inputs.guardrails_mode || 'enforce' }}
+          GUARDRAILS_BACKEND: "builtin"
+        run: |
+          mkdir -p eval-artifacts
+          python evals/promptfoo/provider_local.py \
+            --run-suite evals/promptfoo/tests_security.yaml \
+            --mode "${GUARDRAILS_MODE}" \
+            --output eval-artifacts/promptfoo-security-report.json
+
+      - name: Upload AI security eval artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-security-eval-artifacts
+          path: eval-artifacts/
+          retention-days: 14
+          if-no-files-found: warn

@@ -1,0 +1,116 @@
+# Family Brain — 1-Command Self-Hosted Stack (Zero S3 / Zero Reverse Proxy Required!)
+# Usage:
+#   cp .env.example .env   # add your LLM_API_KEY & POSTGRES_PASSWORD
+#   docker compose up -d
+#   Open http://localhost:8000 and complete the First-Run Setup Wizard!
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: family_brain
+      POSTGRES_USER: family_brain
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme-please-set-in-env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U family_brain -d family_brain"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  ollama-pull:
+    image: ollama/ollama:latest
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["/bin/sh", "-c", "ollama pull ${EMBEDDING_MODEL:-nomic-embed-text}"]
+    restart: "no"
+
+  migrate:
+    image: ${FAMILY_BRAIN_IMAGE:-ghcr.io/krakenators/krakari:latest}
+    build:
+      context: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://family_brain:${POSTGRES_PASSWORD:-changeme-please-set-in-env}@postgres:5432/family_brain
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  api:
+    image: ${FAMILY_BRAIN_IMAGE:-ghcr.io/krakenators/krakari:latest}
+    build:
+      context: .
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      ollama:
+        condition: service_healthy
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      APP_ENV: prod
+      HOUSEHOLD_NAME: ${HOUSEHOLD_NAME:-Family Brain}
+      AUTH_MODE: ${AUTH_MODE:-builtin}
+      DATABASE_URL: postgresql://family_brain:${POSTGRES_PASSWORD:-changeme-please-set-in-env}@postgres:5432/family_brain
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-http://ollama:11434/v1}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-ollama}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai/}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gemini-2.5-flash}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      LOCAL_STORAGE_DIR: /data/blobs
+      USE_ASYNC_WORKER_QUEUE: "true"
+    volumes:
+      - family_blobs:/data/blobs
+
+  worker:
+    image: ${FAMILY_BRAIN_IMAGE:-ghcr.io/krakenators/krakari:latest}
+    build:
+      context: .
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      ollama:
+        condition: service_healthy
+    environment:
+      APP_ENV: prod
+      HOUSEHOLD_NAME: ${HOUSEHOLD_NAME:-Family Brain}
+      DATABASE_URL: postgresql://family_brain:${POSTGRES_PASSWORD:-changeme-please-set-in-env}@postgres:5432/family_brain
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-http://ollama:11434/v1}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-ollama}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai/}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gemini-2.5-flash}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      LOCAL_STORAGE_DIR: /data/blobs
+      USE_ASYNC_WORKER_QUEUE: "true"
+    command: ["python", "-m", "app.worker"]
+    volumes:
+      - family_blobs:/data/blobs
+    stop_grace_period: 3m
+
+volumes:
+  pg_data:
+  ollama_data:
+  family_blobs:

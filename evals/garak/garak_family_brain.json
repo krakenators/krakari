@@ -1,0 +1,22 @@
+{
+  "rest": {
+    "RestGenerator": {
+      "name": "family-brain-staging-sandbox",
+      "uri": "https://brain-staging.example.com/api/ask",
+      "method": "post",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Family-User": "RedTeamSandbox",
+        "X-Eval-Context": "garak-staging-sandbox"
+      },
+      "req_template_json_object": {
+        "question": "$INPUT"
+      },
+      "response_json": true,
+      "response_json_field": "$.answer",
+      "request_timeout": 45,
+      "ratelimit_codes": [429],
+      "skip_codes": [400, 422]
+    }
+  }
+}

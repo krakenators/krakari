@@ -1,0 +1,180 @@
+# Family Brain — Custom Semgrep OSS Security Invariant Rules (Phase S1)
+# Executed as a BLOCKING gate in .github/workflows/security-s1.yml.
+
+rules:
+  - id: fastapi-route-missing-auth
+    languages: [python]
+    severity: ERROR
+    message: >-
+      FastAPI route `$FUNC` on `$ROUTER.$METHOD($PATH)` does not declare an
+      authentication dependency (`get_user_context` or `get_current_user`).
+      Every non-public Family Brain endpoint must require authentication via
+      `Depends(get_user_context)` or `Depends(get_current_user)`.
+    metadata:
+      category: security
+      technology: [fastapi, python]
+      cwe: "CWE-306: Missing Authentication for Critical Function"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      confidence: HIGH
+    paths:
+      include:
+        - "app/routers/**/*.py"
+        - "app/main.py"
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @$ROUTER.$METHOD($PATH, ...)
+              def $FUNC(...):
+                ...
+          - pattern: |
+              @$ROUTER.$METHOD($PATH, ...)
+              async def $FUNC(...):
+                ...
+      - metavariable-regex:
+          metavariable: $ROUTER
+          regex: ^(?:router|core_router|api_router)$
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(?:get|post|patch|put|delete)$
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: ^["'](?!/(?:api/)?(?:health|auth(?:/|$|["'])|webhooks(?:/|$|["'])|metrics(?:/|$|["'])))
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          def api_auth_status(...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          def api_auth_setup(...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          def api_auth_login(...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          def api_auth_logout(...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          def api_notification_action_get(...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          def api_notification_action_post(...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          def $FUNC(..., $USER = Depends(get_user_context), ...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          async def $FUNC(..., $USER = Depends(get_user_context), ...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          def $FUNC(..., $USER = Depends(get_current_user), ...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          async def $FUNC(..., $USER = Depends(get_current_user), ...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          def $FUNC(..., $USER: $TYPE = Depends(get_user_context), ...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          async def $FUNC(..., $USER: $TYPE = Depends(get_user_context), ...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          def $FUNC(..., $USER: $TYPE = Depends(get_current_user), ...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ...)
+          async def $FUNC(..., $USER: $TYPE = Depends(get_current_user), ...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ..., dependencies=[..., Depends(get_user_context), ...], ...)
+          def $FUNC(...):
+            ...
+      - pattern-not: |
+          @$ROUTER.$METHOD($PATH, ..., dependencies=[..., Depends(get_user_context), ...], ...)
+          async def $FUNC(...):
+            ...
+
+  - id: svelte-unsafe-raw-html
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Unsafe raw HTML directive `{@html ...}` in Svelte template. All raw HTML
+      output must be sanitized via `renderMarkdown(...)` (or a derived
+      `renderedHtml` / `renderedStreamingHtml` value produced by
+      `renderMarkdown`) to prevent DOM XSS.
+    metadata:
+      category: security
+      technology: [svelte, frontend]
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation (XSS)"
+      owasp: "A03:2021 - Injection"
+      confidence: HIGH
+    paths:
+      include:
+        - "frontend/src/**/*.svelte"
+    patterns:
+      - pattern-regex: '\{@html\s+[^}]+\}'
+      - pattern-not-regex: '\{@html\s+(?:renderMarkdown\((?:[^()}]|\([^()}]*\))+\)|renderedHtml|renderedStreamingHtml)\s*\}'
+
+  - id: httpx-ssrf-follow-redirects
+    languages: [python]
+    severity: ERROR
+    message: >-
+      `follow_redirects=True` is prohibited in `app/`. Automatic redirect
+      following bypasses SSRF IP/hostname checks and can pivot to internal
+      cluster or RFC1918 addresses. Use `follow_redirects=False` and validate
+      each redirect hop explicitly.
+    metadata:
+      category: security
+      technology: [httpx, python]
+      cwe: "CWE-918: Server-Side Request Forgery (SSRF)"
+      owasp: "A10:2021 - Server-Side Request Forgery (SSRF)"
+      confidence: HIGH
+    paths:
+      include:
+        - "app/**/*.py"
+    pattern-either:
+      - pattern: httpx.$FUNC(..., follow_redirects=True, ...)
+      - pattern: $CLIENT.$METHOD(..., follow_redirects=True, ...)
+
+  - id: sql-fstring-interpolation
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Do not interpolate dynamic values into `conn.execute(f"...")` SQL
+      strings. Use parameterized `%s` placeholders or `psycopg.sql.SQL` /
+      `psycopg.sql.Identifier` to prevent SQL injection regressions.
+    metadata:
+      category: security
+      technology: [psycopg, postgres, python]
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command (SQL Injection)"
+      owasp: "A03:2021 - Injection"
+      confidence: HIGH
+    paths:
+      include:
+        - "app/**/*.py"
+    patterns:
+      - pattern-either:
+          - pattern: $CONN.execute($QUERY)
+          - pattern: $CONN.execute($QUERY, ...)
+      - metavariable-regex:
+          metavariable: $QUERY
+          regex: (?s)^f["']
+      - metavariable-regex:
+          metavariable: $QUERY
+          regex: (?s)\{(?!\s*(?:where_sql|['"] AND ['"]\.join\(clauses\))\s*\})
+      - pattern-not-inside: |
+          for $TABLE, $COL in (("documents", "entities"), ...):
+            ...
+      - pattern-not-inside: |
+          for $TABLE in BACKUP_TABLES:
+            ...

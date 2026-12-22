@@ -1,0 +1,18 @@
+# Checkov IaC Security Configuration for Family Brain
+# Phase S2: Advisory mode initially (`soft-fail: true`) with SARIF upload.
+# Flip `soft-fail: false` once non-root Dockerfile & container hardening (Phase S1/S2) are merged.
+branch: main
+compact: true
+download-external-modules: false
+evaluate-variables: true
+framework:
+  - dockerfile
+  - docker_compose
+quiet: false
+soft-fail: true
+skip-path:
+  - .git
+  - .venv
+  - frontend/node_modules
+  - frontend/build
+  - .pytest_cache

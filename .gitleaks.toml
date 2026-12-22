@@ -1,0 +1,67 @@
+# Family Brain — Gitleaks Secret Scanning Configuration (Phase S1)
+# Extends the upstream Gitleaks default ruleset with homelab/AI-specific rules
+# and explicit allowlists for test fixtures and documented placeholders.
+
+title = "Family Brain Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "openbao-root-or-service-token"
+description = "OpenBao / Vault root, service, batch, or recovery token"
+regex = '''\b(?:hvs|hvb|hvr)\.[A-Za-z0-9_-]{24,}\b'''
+keywords = ["hvs.", "hvb.", "hvr."]
+tags = ["secret", "openbao", "vault"]
+
+[[rules]]
+id = "openbao-legacy-root-token"
+description = "OpenBao / Vault legacy s.* root or service token assignment"
+regex = '''(?i)(?:openbao|bao|vault)[a-z0-9_.-]{0,24}(?:token|root)[a-z0-9_.-]{0,12}\s*[:=]\s*["']?(s\.[A-Za-z0-9]{24,})["']?'''
+secretGroup = 1
+keywords = ["openbao", "bao", "vault"]
+tags = ["secret", "openbao", "vault"]
+
+[[rules]]
+id = "authelia-argon2id-hash"
+description = "Authelia Argon2id password hash"
+regex = '''\$argon2id\$v=\d+\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=]{16,}\$[A-Za-z0-9+/=]{32,}'''
+keywords = ["$argon2id$"]
+tags = ["secret", "authelia", "password-hash"]
+
+[[rules]]
+id = "gemini-api-key"
+description = "Google Gemini / AI Studio API key"
+regex = '''\bAIza[0-9A-Za-z_-]{35}\b'''
+keywords = ["AIza"]
+tags = ["secret", "gemini", "google", "llm"]
+
+[[rules]]
+id = "openai-api-key"
+description = "OpenAI API key (standard, project, service account, or admin)"
+regex = '''\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}\b'''
+entropy = 3.5
+keywords = ["sk-"]
+tags = ["secret", "openai", "llm"]
+
+[allowlist]
+description = "Allowlists for unit test fixtures, example env templates, lockfiles, and obvious placeholders"
+paths = [
+  '''^tests/''',
+  '''^evals/''',
+  '''^\.env\.example$''',
+  '''^frontend/package-lock\.json$''',
+  '''^requirements\.lock$''',
+]
+regexes = [
+  '''(?i)changeme''',
+  '''(?i)replace[-_]?me''',
+  '''(?i)example[-_]?(?:key|token|secret)''',
+  '''(?i)your[-_]?(?:api[-_]?key|client[-_]?secret|secret|token)''',
+  '''(?i)dummy[-_]?(?:key|token|secret)''',
+]
+stopwords = [
+  "changeme",
+  "ollama",
+  "placeholder",
+]

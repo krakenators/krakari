@@ -1,0 +1,49 @@
+# ==============================================================================
+# ProjectDiscovery Nuclei Profile — Family Brain STAGING ONLY
+# ==============================================================================
+# Usage:
+#   nuclei -config security/dast/nuclei-profile.yaml \
+#          -u https://brain-staging.example.com \
+#          -sarif-export security/dast/reports/nuclei-report.sarif \
+#          -markdown-export security/dast/reports/nuclei-md
+#
+# Designed for homelab k3s staging (`brain-staging.example.com`) with conservative
+# rate limiting so we never overwhelm Traefik, FastAPI, or CNPG Postgres.
+# NEVER target production (`brain.example.com`).
+# ==============================================================================
+
+templates:
+  - http/misconfiguration
+  - http/exposures
+  - http/cves
+  - http/vulnerabilities/generic
+
+# Exclude destructive, noisy, or DoS-oriented templates
+exclude-tags:
+  - dos
+  - fuzz
+  - intrusive
+  - bruteforce
+  - sqli-time
+
+severity:
+  - low
+  - medium
+  - high
+  - critical
+
+# Conservative homelab staging rate limits
+rate-limit: 25
+rate-limit-minute: 1200
+bulk-size: 10
+concurrency: 10
+timeout: 10
+retries: 1
+
+# Redirect and transport handling
+follow-redirects: true
+max-redirects: 5
+disable-update-check: true
+stats: true
+stats-interval: 15
+no-color: true

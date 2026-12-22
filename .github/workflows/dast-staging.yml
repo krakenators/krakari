@@ -1,0 +1,126 @@
+name: Staging DAST (ZAP + Nuclei)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: "Staging target URL (production URLs are hard-blocked)"
+        required: false
+        default: "https://brain-staging.example.com"
+        type: string
+      run_active_scan:
+        description: "Run full ZAP Automation Framework plan (false = ZAP baseline passive scan)"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    # Weekly Sunday 04:00 UTC against staging mirror only
+    - cron: "0 4 * * 0"
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+concurrency:
+  group: dast-staging
+  cancel-in-progress: false
+
+jobs:
+  dast-staging:
+    name: OWASP ZAP + Nuclei Staging DAST
+    # Family Brain staging lives on private LAN / Tailscale (zero public ingress).
+    # Switch to `ubuntu-latest` + uncomment the ephemeral Tailscale step below if
+    # running without a self-hosted LAN runner.
+    runs-on: [self-hosted, linux, lan]
+    timeout-minutes: 30
+    env:
+      TARGET_URL: ${{ inputs.target_url || vars.STAGING_URL || 'https://brain-staging.example.com' }}
+      REPORT_DIR: security/dast/reports
+      ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
+      NUCLEI_IMAGE: projectdiscovery/nuclei:v3.3.7
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # --- Optional Ephemeral Tunnel Template (for GitHub-hosted ubuntu-latest) ---
+      # - name: Connect ephemeral Tailscale tunnel to homelab staging
+      #   uses: tailscale/github-action@v3
+      #   with:
+      #     oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      #     oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+      #     tags: tag:ci-dast-staging
+      # - name: Map private staging DNS
+      #   run: echo "192.0.2.10 brain-staging.example.com" | sudo tee -a /etc/hosts
+
+      - name: Enforce staging-only guardrail (hard-block production)
+        run: |
+          bash security/dast/run-staging-dast.sh --dry-run
+
+      - name: Staging pre-flight health check
+        run: |
+          mkdir -p "${REPORT_DIR}/nuclei-md"
+          curl -fsSk --max-time 10 "${TARGET_URL}/health" >/dev/null
+          curl -fsSk --max-time 10 "${TARGET_URL}/openapi.json" >/dev/null
+
+      - name: Run OWASP ZAP against staging
+        continue-on-error: true
+        run: |
+          if [ "${{ inputs.run_active_scan }}" = "true" ]; then
+            docker run --rm --network host \
+              -e TARGET_URL="${TARGET_URL}" \
+              -e ZAP_REPORT_DIR="/zap/wrk/reports" \
+              -v "${PWD}/security/dast:/zap/wrk:rw" \
+              "${ZAP_IMAGE}" \
+              zap.sh -cmd -autorun /zap/wrk/zap-automation.yaml
+          else
+            docker run --rm --network host \
+              -v "${PWD}/security/dast:/zap/wrk:rw" \
+              "${ZAP_IMAGE}" \
+              zap-baseline.py \
+                -t "${TARGET_URL}" \
+                -r reports/zap-report.html \
+                -w reports/zap-report.md \
+                -J reports/zap-report.json \
+                -m 3 \
+                -I
+          fi
+
+      - name: Run Nuclei against staging
+        continue-on-error: true
+        run: |
+          docker run --rm --network host \
+            -v "${PWD}/security/dast:/dast:ro" \
+            -v "${PWD}/${REPORT_DIR}:/reports:rw" \
+            "${NUCLEI_IMAGE}" \
+            -config /dast/nuclei-profile.yaml \
+            -u "${TARGET_URL}" \
+            -sarif-export /reports/nuclei-report.sarif \
+            -markdown-export /reports/nuclei-md \
+            -o /reports/nuclei-findings.txt
+
+      - name: Upload OWASP ZAP SARIF to GitHub Code Scanning
+        if: always() && hashFiles('security/dast/reports/zap-report.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: security/dast/reports/zap-report.sarif
+          category: dast-zap-staging
+
+      - name: Upload Nuclei SARIF to GitHub Code Scanning
+        if: always() && hashFiles('security/dast/reports/nuclei-report.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: security/dast/reports/nuclei-report.sarif
+          category: dast-nuclei-staging
+
+      - name: Upload DAST HTML, Markdown, and SARIF report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-dast-reports
+          path: security/dast/reports/
+          if-no-files-found: warn
+          retention-days: 30

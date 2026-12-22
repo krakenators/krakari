@@ -1,0 +1,263 @@
+"""Unit tests for non-blocking async Smart Capture queue & worker job."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+from uuid import uuid4
+
+from app.services.input_classifier import ClassificationResult
+from app.services.smart_capture import enqueue_smart_capture, process_smart_capture
+
+
+def test_enqueue_smart_capture_stages_files_and_queues_job(tmp_path: Path):
+    f1 = tmp_path / "lidl1.jpg"
+    f1.write_bytes(b"\xff\xd8\xff\xe0img1")
+
+    mock_storage = MagicMock()
+    mock_storage.enabled = True
+    mock_storage.upload_file_path.return_value = ("family-docs", "dev/uploads/abc_lidl1.jpg")
+
+    tid = uuid4()
+    asst_id = uuid4()
+    tracking_id = uuid4()
+    user_id = uuid4()
+
+    @contextmanager
+    def fake_conn():
+        conn = MagicMock()
+        user_row = {
+            "id": user_id,
+            "thread_id": tid,
+            "role": "user",
+            "content": "Attached lidl1.jpg",
+            "sources": [],
+            "tool_calls": [],
+            "metadata": {},
+            "created_at": "2026-12-18T00:00:00Z",
+        }
+        asst_row = {
+            "id": asst_id,
+            "thread_id": tid,
+            "role": "assistant",
+            "content": "Queued lidl1.jpg",
+            "sources": [],
+            "tool_calls": ["smart_capture"],
+            "metadata": {"smart_capture_status": "queued"},
+            "created_at": "2026-12-18T00:00:00Z",
+        }
+        doc_row = {"id": tracking_id}
+        thread_row = {
+            "id": tid,
+            "owner_user": "Alex",
+            "title": "Upload: lidl1.jpg",
+            "tuning_context": {},
+            "is_shared": False,
+            "archived": False,
+            "created_at": "2026-12-18T00:00:00Z",
+            "updated_at": "2026-12-18T00:00:00Z",
+        }
+        cnt_row = {"cnt": 2}
+        conn.execute.return_value.fetchone.side_effect = [user_row, asst_row, doc_row, thread_row, cnt_row]
+        yield conn
+
+    with (
+        patch("app.services.smart_capture.get_storage", return_value=mock_storage),
+        patch("app.services.smart_capture.get_conn", fake_conn),
+        patch("app.services.smart_capture.enqueue_ingest_job") as mock_enq,
+    ):
+        res = enqueue_smart_capture(
+            thread_id=tid,
+            thread_title="New Chat",
+            owner_user="Alex",
+            user_circles=["household"],
+            effective_attachments=[
+                {"file_path": f1, "filename": "lidl1.jpg", "content_type": "image/jpeg"}
+            ],
+        )
+
+    assert mock_storage.upload_file_path.call_count == 1
+    assert mock_enq.called
+    assert mock_enq.call_args.kwargs["job_type"] == "smart_capture"
+    assert res["assistant_message"]["metadata"]["smart_capture_status"] == "queued"
+
+
+def test_process_smart_capture_routes_circular_and_updates_chat_message(tmp_path: Path):
+    tracking_id = uuid4()
+    asst_id = str(uuid4())
+    tid = str(uuid4())
+
+    doc_row = {
+        "id": tracking_id,
+        "title": "Upload: lidl1.jpg",
+        "metadata": {
+            "smart_capture": {
+                "batch_id": "batch123",
+                "thread_id": tid,
+                "assistant_message_id": asst_id,
+                "owner_user": "Alex",
+                "user_circles": ["household"],
+                "explicit_domain": "household",
+                "visibility": "household",
+                "text": "",
+                "staged_files": [
+                    {
+                        "filename": "lidl1.jpg",
+                        "content_type": "image/jpeg",
+                        "bucket": "family-docs",
+                        "s3_key": "dev/uploads/lidl1.jpg",
+                    }
+                ],
+            }
+        },
+    }
+
+    @contextmanager
+    def fake_conn():
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = doc_row
+        yield conn
+
+    mock_storage = MagicMock()
+    mock_storage.download_to_path.side_effect = lambda b, k, dest: Path(dest).write_bytes(b"\xff\xd8\xff")
+
+    fake_circular = {
+        "store": "Lidl",
+        "valid_until": "2026-12-25",
+        "all_expired": False,
+        "imported_count": 12,
+        "deals": [{"item_name": "Butter", "sale_price": "$2.99"}],
+        "matches": [],
+    }
+
+    with (
+        patch("app.services.smart_capture.get_conn", fake_conn),
+        patch("app.services.smart_capture.get_storage", return_value=mock_storage),
+        patch("app.services.smart_capture.update_document_progress"),
+        patch(
+            "app.services.smart_capture.classify_capture_input",
+            return_value=ClassificationResult(domain="kitchen_deals", confidence=0.95, method="llm"),
+        ),
+        patch("app.services.kitchen_deals.ingest_circular_deals", return_value=fake_circular),
+        patch("app.services.smart_capture._update_chat_assistant_message") as mock_upd,
+    ):
+        res = process_smart_capture(tracking_id)
+
+    assert res.status == "processed"
+    assert "Lidl" in res.title
+    assert mock_upd.called
+    assert "12 deals" in mock_upd.call_args.kwargs["content"]
+    assert "/kitchen?tab=deals" in mock_upd.call_args.kwargs["content"]
+
+
+def test_enqueue_smart_capture_respects_documents_check_constraints(tmp_path: Path):
+    valid_source_types = {"note", "pdf", "photo", "email", "audio", "other"}
+    valid_statuses = {"pending", "queued", "processing", "processed", "failed"}
+
+    cases = [
+        ("flyer.pdf", "application/pdf", b"%PDF-1.4", "pdf"),
+        ("circular.jpg", "image/jpeg", b"\xff\xd8\xff", "photo"),
+        ("clip.mp3", "audio/mpeg", b"ID3", "audio"),
+        ("notes.bin", "application/octet-stream", b"abc", "other"),
+    ]
+
+    for fname, ctype, payload, expected_st in cases:
+        fpath = tmp_path / fname
+        fpath.write_bytes(payload)
+        recorded_inserts: list[tuple[str, tuple]] = []
+
+        mock_storage = MagicMock()
+        mock_storage.enabled = True
+        mock_storage.upload_file_path.return_value = ("family-docs", f"dev/uploads/{fname}")
+
+        tid = uuid4()
+        uid = uuid4()
+        aid = uuid4()
+        did = uuid4()
+
+        @contextmanager
+        def fake_conn():
+            conn = MagicMock()
+
+            def _exec(sql, params=None):
+                if "INSERT INTO documents" in sql:
+                    recorded_inserts.append((sql, params))
+                cur = MagicMock()
+                if "INSERT INTO chat_messages" in sql and "'user'" in sql:
+                    cur.fetchone.return_value = {"id": uid, "thread_id": tid, "role": "user", "content": "", "sources": [], "tool_calls": [], "metadata": {}, "created_at": "2026-12-19T00:00:00Z"}
+                elif "INSERT INTO chat_messages" in sql:
+                    cur.fetchone.return_value = {"id": aid, "thread_id": tid, "role": "assistant", "content": "", "sources": [], "tool_calls": [], "metadata": {"smart_capture_status": "queued"}, "created_at": "2026-12-19T00:00:00Z"}
+                elif "INSERT INTO documents" in sql:
+                    cur.fetchone.return_value = {"id": did}
+                elif "UPDATE chat_threads" in sql:
+                    cur.fetchone.return_value = {"id": tid, "owner_user": "Alex", "title": fname, "tuning_context": {}, "is_shared": False, "archived": False, "created_at": "2026-12-19T00:00:00Z", "updated_at": "2026-12-19T00:00:00Z"}
+                else:
+                    cur.fetchone.return_value = {"cnt": 2}
+                return cur
+
+            conn.execute.side_effect = _exec
+            yield conn
+
+        with (
+            patch("app.services.smart_capture.get_storage", return_value=mock_storage),
+            patch("app.services.smart_capture.get_conn", fake_conn),
+            patch("app.services.smart_capture.enqueue_ingest_job"),
+        ):
+            enqueue_smart_capture(
+                thread_id=tid,
+                thread_title="New Chat",
+                owner_user="Alex",
+                user_circles=["household"],
+                effective_attachments=[{"file_path": fpath, "filename": fname, "content_type": ctype}],
+            )
+
+        assert len(recorded_inserts) == 1
+        sql, params = recorded_inserts[0]
+        assert params[0] == expected_st
+        assert params[0] in valid_source_types
+        assert "'queued'" in sql
+
+    # Also ensure smart_capture.py never writes invalid document statuses like 'ready'
+    src = (Path(__file__).resolve().parents[1] / "app" / "services" / "smart_capture.py").read_text(encoding="utf-8")
+    import re
+    for st in re.findall(r"status\s*=\s*'([a-z_]+)'", src):
+        assert st in valid_statuses, f"Invalid documents.status literal '{st}' in smart_capture.py"
+
+
+def test_retry_failed_document_preserves_smart_capture_job_type():
+    from app.services.ingest import retry_failed_document
+
+    doc_id = uuid4()
+    inserted_jobs: list[tuple] = []
+
+    @contextmanager
+    def fake_conn():
+        conn = MagicMock()
+
+        def _exec(sql, params=None):
+            cur = MagicMock()
+            if "UPDATE documents" in sql:
+                cur.fetchone.return_value = {
+                    "id": doc_id,
+                    "title": "Upload: flyer.pdf",
+                    "status": "queued",
+                    "progress_stage": "queued",
+                    "progress_detail": {},
+                    "metadata": {"smart_capture": {"batch_id": "abc123", "staged_files": []}},
+                }
+            elif "INSERT INTO ingest_jobs" in sql:
+                inserted_jobs.append(params)
+            return cur
+
+        conn.execute.side_effect = _exec
+        yield conn
+
+    with patch("app.services.ingest.get_conn", fake_conn):
+        res = retry_failed_document(doc_id, current_user="Alex", user_circles=["household"])
+
+    assert res is not None
+    assert len(inserted_jobs) == 1
+    assert inserted_jobs[0][1] == "smart_capture"
+
+

@@ -1,0 +1,192 @@
+name: Security S1 — Shift-Left & Supply Chain
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  schedule:
+    # Weekly Monday 06:00 UTC supply-chain & CVE sweep
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-s1-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gitleaks:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scan (blocking)
+        run: |
+          docker run --rm \
+            --entrypoint sh \
+            -v "${{ github.workspace }}:/src" \
+            -w /src \
+            zricethezav/gitleaks:latest \
+            -c "git config --global --add safe.directory /src && gitleaks git /src --config /src/.gitleaks.toml --gitleaks-ignore-path /src/.gitleaksignore --verbose --redact"
+
+  semgrep:
+    name: SAST (Semgrep OSS)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Family Brain custom Semgrep invariants (blocking)
+        run: |
+          docker run --rm \
+            --entrypoint sh \
+            -v "${{ github.workspace }}:/src" \
+            -w /src \
+            semgrep/semgrep:latest \
+            -c "git config --global --add safe.directory /src && semgrep scan --config .semgrep/family-brain.yml --error --sarif --output /src/semgrep-family-brain.sarif ."
+
+      - name: Upload Family Brain custom Semgrep SARIF
+        if: always() && hashFiles('semgrep-family-brain.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: semgrep-family-brain.sarif
+          category: semgrep-family-brain
+
+      - name: Run Semgrep OSS community packs (advisory)
+        continue-on-error: true
+        run: |
+          docker run --rm \
+            --entrypoint sh \
+            -v "${{ github.workspace }}:/src" \
+            -w /src \
+            semgrep/semgrep:latest \
+            -c "git config --global --add safe.directory /src && semgrep scan --config p/python --config p/fastapi --config p/typescript --config p/owasp-top-ten --config .semgrep/family-brain.yml --error --sarif --output /src/semgrep-oss-packs.sarif ."
+
+      - name: Upload Semgrep OSS packs SARIF
+        if: always() && hashFiles('semgrep-oss-packs.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: semgrep-oss-packs.sarif
+          category: semgrep-oss-packs
+
+  osv-scanner:
+    name: Dependency Vulnerability Scan (OSV-Scanner)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Scan pyproject.toml, requirements.lock, and frontend/package-lock.json
+        continue-on-error: true
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" \
+            -w /src \
+            ghcr.io/google/osv-scanner:latest \
+            scan \
+              --lockfile=requirements.txt:requirements.lock \
+              --lockfile=frontend/package-lock.json \
+              --recursive \
+              .
+
+  trivy-fs-and-image:
+    name: Trivy FS, Dockerfile, Image & CycloneDX SBOM
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Trivy filesystem vulnerability & secret scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: "."
+          scanners: vuln,secret
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-fs.sarif
+
+      - name: Upload Trivy FS SARIF
+        if: always() && hashFiles('trivy-fs.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Run Trivy Dockerfile misconfiguration scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: Dockerfile
+          severity: CRITICAL,HIGH
+          format: sarif
+          output: trivy-dockerfile.sarif
+
+      - name: Upload Trivy Dockerfile SARIF
+        if: always() && hashFiles('trivy-dockerfile.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-dockerfile.sarif
+          category: trivy-dockerfile
+
+      - name: Build local container image for Trivy image scan
+        run: docker build -t family-brain:trivy-scan .
+
+      - name: Run Trivy container image vulnerability scan
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: family-brain:trivy-scan
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-image.sarif
+
+      - name: Upload Trivy image SARIF
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Generate CycloneDX SBOM artifact
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: "."
+          format: cyclonedx
+          output: family-brain-sbom.cdx.json
+
+      - name: Upload CycloneDX SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: family-brain-cyclonedx-sbom
+          path: family-brain-sbom.cdx.json
+          retention-days: 30
