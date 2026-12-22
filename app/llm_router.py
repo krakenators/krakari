@@ -339,7 +339,7 @@ def save_ai_config(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def reset_ai_config() -> dict[str, Any]:
-    """Delete DB override so Family Brain reverts to env/OpenBao defaults."""
+    """Delete DB override so Krakari reverts to env/OpenBao defaults."""
     from app.db import get_conn
 
     with get_conn() as conn:

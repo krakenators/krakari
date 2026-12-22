@@ -1,6 +1,6 @@
 """Generic, config-driven MCP Client Manager (Phase 2D).
 
-Connects Family Brain to any remote MCP server over Streamable HTTP or SSE
+Connects Krakari to any remote MCP server over Streamable HTTP or SSE
 (Google Calendar & Gmail, Home Assistant, custom homelab tools, etc.) with:
 - Strict per-user & circle scoping (`household`, `personal`, `circle`)
 - Read vs. Write safety rails (mutating tools require explicit user confirmation)
@@ -350,7 +350,7 @@ class _BackgroundAsyncLoop:
                 ready.set()
                 loop.run_forever()
 
-            t = threading.Thread(target=_runner, name="family-brain-mcp-loop", daemon=True)
+            t = threading.Thread(target=_runner, name="krakari-mcp-loop", daemon=True)
             t.start()
             ready.wait(timeout=5.0)
             self._loop = loop_holder[0]
@@ -700,9 +700,9 @@ class MCPClientManager:
             "\nConnected Live MCP Integrations (available for the active user):\n"
             + "\n".join(connected_summaries)
             + "\nMCP Usage Rules:\n"
-            + "- Use connected Calendar/Gmail tools for live schedules, recent emails, or ad-hoc lookups alongside Family Brain memory.\n"
+            + "- Use connected Calendar/Gmail tools for live schedules, recent emails, or ad-hoc lookups alongside Krakari memory.\n"
             + "- Mutating external tools (creating/editing calendar events, drafting/sending emails, etc.) NEVER execute silently: "
-            + "when you call one, Family Brain queues an inline Approve/Cancel confirmation card for the user and returns `requires_confirmation: true`. "
+            + "when you call one, Krakari queues an inline Approve/Cancel confirmation card for the user and returns `requires_confirmation: true`. "
             + "Summarize the proposed action clearly and tell the user they can click Approve or Cancel below.\n"
             + "- If an MCP tool returns `needs_auth: true` with an `auth_url`, share that link clearly so the user can authorize their account.\n"
         )

@@ -1,5 +1,5 @@
 [project]
-name = "family-brain"
+name = "krakari"
 version = "0.1.0"
 description = "Self-hosted family knowledge base and hybrid RAG service"
 requires-python = ">=3.12"

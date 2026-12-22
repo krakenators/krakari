@@ -1,7 +1,7 @@
-# Family Brain & Homelab — Current Live Architecture
+# Krakari & Homelab — Current Live Architecture
 
 > **Snapshot Date:** December 11, 2026
-> **Cluster:** `k3s-01` (`192.0.2.10`) · **100% Private LAN / Tailscale VPN** (zero public ports) · **Strict GitOps** (`your-org/k3s-homelab` + `your-org/family-brain`)
+> **Cluster:** `k3s-01` (`192.0.2.10`) · **100% Private LAN / Tailscale VPN** (zero public ports) · **Strict GitOps** (`your-org/k3s-homelab` + `your-org/krakari`)
 
 ---
 
@@ -28,8 +28,8 @@ flowchart TB
     end
 
     subgraph FamilyRag["Namespace: family-rag (ClusterIP Only)"]
-        API["family-brain-api (FastAPI + SvelteKit SPA, Strict Remote-User)"]
-        Worker["family-brain-worker (SKIP LOCKED Async Queue Consumer)"]
+        API["krakari-api (FastAPI + SvelteKit SPA, Strict Remote-User)"]
+        Worker["krakari-worker (SKIP LOCKED Async Queue Consumer)"]
         DevStack["Dev Mirror (brain-dev API + Worker, Local Auth Mode)"]
         Paperless["Paperless-ngx + Redis (Parked at replicas: 0)"]
         CloudBeaver["CloudBeaver DB UI (db.example.com, Admins Only)"]
@@ -101,10 +101,10 @@ sequenceDiagram
     actor User as Alex / Sam
     participant Traefik as Traefik (HTTPS)
     participant Authelia as Authelia SSO
-    participant API as family-brain-api
+    participant API as krakari-api
     participant S3 as Garage S3
     participant DB as Postgres (CNPG)
-    participant Worker as family-brain-worker
+    participant Worker as krakari-worker
     participant AI as LLM + Ollama
 
     User->>Traefik: HTTPS Request to brain.example.com
@@ -141,7 +141,7 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | **Network & TLS Edge** | Single LAN entry point (`:80/:443`), automatic HTTP→HTTPS (`301`), zero raw `LoadBalancer` app ports, offline Private PKI (`kraken-home-ca`) | Traefik v3, `cert-manager`, `kraken-wildcard-tls`, 10 active TLS certs | **Live (14/14 green)** |
 | **Identity & Access** | Centralized SSO + Passkey/TOTP readiness, RBAC (`admins` vs `household`), zero plaintext secrets in Git | Authelia v4.39, OpenBao, External Secrets Operator | **Live (`brain`, `paperless`, `db`, `traefik`)** |
-| **API & Interactive UX** | Fast HTTP/SSE chat, conversational capture, strict `Remote-User` identity, visibility enforcement (`household` vs `private`), global activity pill | `family-brain-api` (FastAPI + SvelteKit SPA) | **Live (Prod & Dev)** |
-| **Durable Async Ingestion** | Decoupled heavy work (OCR, PDF parsing, batch embeddings, retries, stale-lock recovery, external ID deduplication) | `family-brain-worker` (`SKIP LOCKED` on `ingest_jobs`), `Paperless-ngx` *(parked at `replicas: 0`)* | **Live (Prod & Dev)** |
+| **API & Interactive UX** | Fast HTTP/SSE chat, conversational capture, strict `Remote-User` identity, visibility enforcement (`household` vs `private`), global activity pill | `krakari-api` (FastAPI + SvelteKit SPA) | **Live (Prod & Dev)** |
+| **Durable Async Ingestion** | Decoupled heavy work (OCR, PDF parsing, batch embeddings, retries, stale-lock recovery, external ID deduplication) | `krakari-worker` (`SKIP LOCKED` on `ingest_jobs`), `Paperless-ngx` *(parked at `replicas: 0`)* | **Live (Prod & Dev)** |
 | **Memory & Storage** | Hybrid RAG (vector + FTS + timeline events + Household Ontology `entities`), durable object storage | CNPG Postgres 18 + `pgvector`, `ollama-embed`, NAS Garage S3 | **Live (8/8 benchmark)** |
 | **Extensible Pipes *(Next)*** | Pull-based live personal tools (Calendar, Gmail) & push-based automated sync pipes | Phase 2B `MCPClientManager` + Phase 3 `gmail-sync` CronJob | **Ready to build** |

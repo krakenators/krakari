@@ -1,4 +1,4 @@
-# Family Brain — 1-Command Self-Hosted Stack (Zero S3 / Zero Reverse Proxy Required!)
+# Krakari — 1-Command Self-Hosted Stack (Zero S3 / Zero Reverse Proxy Required!)
 # Usage:
 #   cp .env.example .env   # add your LLM_API_KEY & POSTGRES_PASSWORD
 #   docker compose up -d
@@ -42,7 +42,7 @@ services:
     restart: "no"
 
   migrate:
-    image: ${FAMILY_BRAIN_IMAGE:-ghcr.io/krakenators/krakari:latest}
+    image: ${KRAKARI_IMAGE:-ghcr.io/krakenators/krakari:latest}
     build:
       context: .
     depends_on:
@@ -54,7 +54,7 @@ services:
     restart: "no"
 
   api:
-    image: ${FAMILY_BRAIN_IMAGE:-ghcr.io/krakenators/krakari:latest}
+    image: ${KRAKARI_IMAGE:-ghcr.io/krakenators/krakari:latest}
     build:
       context: .
     restart: unless-stopped
@@ -67,7 +67,7 @@ services:
       - "${PORT:-8000}:8000"
     environment:
       APP_ENV: prod
-      HOUSEHOLD_NAME: ${HOUSEHOLD_NAME:-Family Brain}
+      HOUSEHOLD_NAME: ${HOUSEHOLD_NAME:-Krakari}
       AUTH_MODE: ${AUTH_MODE:-builtin}
       DATABASE_URL: postgresql://family_brain:${POSTGRES_PASSWORD:-changeme-please-set-in-env}@postgres:5432/family_brain
       EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-http://ollama:11434/v1}
@@ -83,7 +83,7 @@ services:
       - family_blobs:/data/blobs
 
   worker:
-    image: ${FAMILY_BRAIN_IMAGE:-ghcr.io/krakenators/krakari:latest}
+    image: ${KRAKARI_IMAGE:-ghcr.io/krakenators/krakari:latest}
     build:
       context: .
     restart: unless-stopped
@@ -94,7 +94,7 @@ services:
         condition: service_healthy
     environment:
       APP_ENV: prod
-      HOUSEHOLD_NAME: ${HOUSEHOLD_NAME:-Family Brain}
+      HOUSEHOLD_NAME: ${HOUSEHOLD_NAME:-Krakari}
       DATABASE_URL: postgresql://family_brain:${POSTGRES_PASSWORD:-changeme-please-set-in-env}@postgres:5432/family_brain
       EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-http://ollama:11434/v1}
       EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-ollama}

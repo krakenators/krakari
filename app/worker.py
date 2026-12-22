@@ -264,7 +264,7 @@ def main() -> None:
         except OSError:
             logger.warning("Failed to bind worker metrics server on port %d", settings.worker_metrics_port, exc_info=True)
     logger.info(
-        "Family Brain worker started (id=%s, app_env=%s, concurrency=%d, poll=%.2fs)",
+        "Krakari worker started (id=%s, app_env=%s, concurrency=%d, poll=%.2fs)",
         worker_name,
         settings.app_env,
         concurrency,
@@ -329,7 +329,7 @@ def main() -> None:
             metrics_server.shutdown()
             metrics_server.server_close()
         close_pool()
-        logger.info("Family Brain worker stopped cleanly")
+        logger.info("Krakari worker stopped cleanly")
 
 
 if __name__ == "__main__":

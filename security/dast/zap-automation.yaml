@@ -1,5 +1,5 @@
 # ==============================================================================
-# OWASP ZAP Automation Framework Plan — Family Brain STAGING ONLY
+# OWASP ZAP Automation Framework Plan — Krakari STAGING ONLY
 # ==============================================================================
 # Target: https://brain-staging.example.com (dev mirror, local auth mode)
 # NEVER run this plan against production (https://brain.example.com).
@@ -16,7 +16,7 @@
 
 env:
   contexts:
-    - name: "family-brain-staging"
+    - name: "krakari-staging"
       urls:
         - "${TARGET_URL:-https://brain-staging.example.com}"
       includePaths:
@@ -52,11 +52,11 @@ jobs:
     parameters:
       apiUrl: "${TARGET_URL:-https://brain-staging.example.com}/openapi.json"
       targetUrl: "${TARGET_URL:-https://brain-staging.example.com}"
-      context: "family-brain-staging"
+      context: "krakari-staging"
 
   - type: spider
     parameters:
-      context: "family-brain-staging"
+      context: "krakari-staging"
       url: "${TARGET_URL:-https://brain-staging.example.com}"
       maxDuration: 3
       maxDepth: 3
@@ -71,8 +71,8 @@ jobs:
 
   - type: activeScan
     parameters:
-      context: "family-brain-staging"
-      policy: "FamilyBrain-Staging-Safe"
+      context: "krakari-staging"
+      policy: "Krakari-Staging-Safe"
       maxRuleDurationInMins: 2
       maxScanDurationInMins: 10
       threadPerHost: 2
@@ -125,7 +125,7 @@ jobs:
       template: "sarif-json"
       reportDir: "${ZAP_REPORT_DIR:-/zap/wrk/reports}"
       reportFile: "zap-report.sarif"
-      reportTitle: "Family Brain Staging DAST (OWASP ZAP)"
+      reportTitle: "Krakari Staging DAST (OWASP ZAP)"
       reportDescription: "Automated staging DAST scan driven by /openapi.json against brain-staging.example.com"
     risks:
       - high
@@ -138,7 +138,7 @@ jobs:
       template: "traditional-md"
       reportDir: "${ZAP_REPORT_DIR:-/zap/wrk/reports}"
       reportFile: "zap-report.md"
-      reportTitle: "Family Brain Staging DAST (OWASP ZAP)"
+      reportTitle: "Krakari Staging DAST (OWASP ZAP)"
     risks:
       - high
       - medium
@@ -150,7 +150,7 @@ jobs:
       template: "traditional-html"
       reportDir: "${ZAP_REPORT_DIR:-/zap/wrk/reports}"
       reportFile: "zap-report.html"
-      reportTitle: "Family Brain Staging DAST (OWASP ZAP)"
+      reportTitle: "Krakari Staging DAST (OWASP ZAP)"
     risks:
       - high
       - medium

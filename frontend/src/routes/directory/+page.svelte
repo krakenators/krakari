@@ -466,7 +466,7 @@
 					{#if activeTab === 'core' && !search.trim()}
 						Star important household entries to pin them to Core, or switch to All.
 					{:else}
-						Add your vehicles, home appliances, vet clinics, or standing facts so Family Brain always knows them.
+						Add your vehicles, home appliances, vet clinics, or standing facts so Krakari always knows them.
 					{/if}
 				</p>
 			</div>

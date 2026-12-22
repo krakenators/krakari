@@ -1,4 +1,4 @@
-# Family Brain — Living Roadmap & TODOs
+# Krakari — Living Roadmap & TODOs
 
 > **Source of Truth** for planned milestones, small polish tasks, and long-term vision.
 > Companion docs: [security-hardening-roadmap.md](./security-hardening-roadmap.md) · [architecture-review-v0.5.md](./architecture-review-v0.5.md) · [current-architecture.md](./current-architecture.md) · [self-hosting.md](./self-hosting.md) · [architecture-pipes.md](./architecture-pipes.md) · [mcp-google-setup.md](./mcp-google-setup.md) · [webui-spec.md](./webui-spec.md)
@@ -8,7 +8,7 @@
 ## Core Architectural Principles — Domain Isolation & Configurable Household Circles
 
 ### 1. Domain Isolation
-To keep daily chat fast and household facts completely uncluttered as new capabilities land, Family Brain separates worlds using **`documents.domain`** + purpose-built SQL tables:
+To keep daily chat fast and household facts completely uncluttered as new capabilities land, Krakari separates worlds using **`documents.domain`** + purpose-built SQL tables:
 - `household` *(default)* — Home, vehicles, pets, medical visits, warranties, vendors, quotes, tasks
 - `kitchen` — Recipes (`domain='kitchen'`), fast SQL `lists` (Groceries/Costco), and `pantry_items` (Pantry/Fridge/Backstock/Expirations)
 - `research` — Sandboxed deep research buyer's guides & decision logs
@@ -26,15 +26,15 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 
 ## Release & Git Workflow
 - **Feature branches → Pull Requests → `main`:** All changes develop on feature branches (`feat/...`, `fix/...`, `chore/...`) gated by CI (`pytest`, `svelte-check`, `vite build`) on PRs.
-- **Dev continuous deploy (`:dev`):** Merges to `main` publish `ghcr.io/your-org/family-brain:dev` for `brain-staging.example.com`.
-- **Immutable Prod Releases (`vX.Y.Z`):** Tagging `main` (e.g., `v0.4.0`) publishes immutable `ghcr.io/your-org/family-brain:v0.4.0` + a GitHub Release; prod `k3s-homelab/apps/family-rag/api.yaml` pins explicitly to that tag.
+- **Dev continuous deploy (`:dev`):** Merges to `main` publish `ghcr.io/your-org/krakari:dev` for `brain-staging.example.com`.
+- **Immutable Prod Releases (`vX.Y.Z`):** Tagging `main` (e.g., `v0.4.0`) publishes immutable `ghcr.io/your-org/krakari:v0.4.0` + a GitHub Release; prod `k3s-homelab/apps/family-rag/api.yaml` pins explicitly to that tag.
 
 ---
 
 ### Cross-Cutting Track — Security Hardening, AI Red-Teaming & Observability *(Full Spec: [security-hardening-roadmap.md](./security-hardening-roadmap.md))*
 - [x] **Phase S1 — Shift-Left & Supply Chain (Pre-Commit & CI):**
-  - [x] Add **Gitleaks** pre-commit hook & PR secret-scanning gate across `family-brain` and `k3s-homelab`
-  - [x] Add **Semgrep OSS** (`p/python`, `p/fastapi`, `p/typescript`, `p/owasp-top-ten` + custom Family Brain rules verifying route auth & safe `{@html}`) and **GitHub CodeQL**
+  - [x] Add **Gitleaks** pre-commit hook & PR secret-scanning gate across `krakari` and `k3s-homelab`
+  - [x] Add **Semgrep OSS** (`p/python`, `p/fastapi`, `p/typescript`, `p/owasp-top-ten` + custom Krakari rules verifying route auth & safe `{@html}`) and **GitHub CodeQL**
   - [x] Commit deterministic dependency lockfile + **OSV-Scanner** CVE/slopsquatting gate + **Trivy** container image scan & CycloneDX SBOM on releases
 - [x] **Phase S2 — Cluster Hardening & Observability:**
   - [x] Add **Checkov** IaC scanning on `Dockerfile`, `docker-compose.yml`, and `k3s-homelab/apps/family-rag/`
@@ -136,7 +136,7 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
   - Tiered picks (**Budget** / **Best Bang for the Buck** / **Buy-It-For-Life**) with live prices & verifiable review/rating citations
   - **"Cheap vs. Expensive" breakdown** — exact engineering/spec differences that matter vs. marketing fluff, plus red flags to watch out for
   - Compatibility check against existing household gear/entities (e.g., existing battery platforms, room dimensions, past vendor notes)
-- [ ] **Decision Lifecycle & First-Class Searchability:** Track `researching` → `reviewing` → `decided` with a 1-tap **"Record Decision"** outcome banner; ingest the final report + decision into Family Brain's hybrid RAG index so normal search instantly surfaces the outcome and reasoning months later
+- [ ] **Decision Lifecycle & First-Class Searchability:** Track `researching` → `reviewing` → `decided` with a 1-tap **"Record Decision"** outcome banner; ingest the final report + decision into Krakari's hybrid RAG index so normal search instantly surfaces the outcome and reasoning months later
 
 ### Phase 5B — Privacy Shield: Local-First OCR & Reversible PII Tokenization *(Pre-Req for Health & Finance)*
 *Goal: Sensitive documents (tax forms, bank statements, medical records, IDs) never send raw files or plaintext PII (SSNs, EINs, account/routing numbers, DOBs) across external LLM API boundaries.*
@@ -180,7 +180,7 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 ### Phase 6C — Packaging & Self-Hosting Distribution *(Friends / Commercial Readiness)*
 - [x] First-run admin setup wizard (`AUTH_MODE=builtin`), `scrypt` passwords, HttpOnly DB sessions, CSRF & `AUTH_TRUSTED_PROXIES` (Sprint C)
 - [x] Pluggable `BlobStore` (`STORAGE_BACKEND=local|s3|auto`) + pluggable `PDFExtractor` (`PDF_BACKEND=pymupdf`) + single-command `docker-compose.yml` + multi-arch (`amd64`/`arm64`) container builds + portable backup/restore CLI (Sprint C)
-- [ ] Clean parameterized **Helm Chart** (`charts/family-brain/`) for homelab/K3s users
+- [ ] Clean parameterized **Helm Chart** (`charts/krakari/`) for homelab/K3s users
 - [ ] Declarative `household.yaml` bootstrap option & zero-record empty-state onboarding checklist on Home UI
 - [ ] **Product-Ready Connector & Notification Defaults:** Platform-owned OAuth apps + transactional email (SES/Resend) + auto-bootstrapped VAPID/HMAC secrets so end users connect Google/notifications in 1 click without touching OpenBao or env vars (Phase 2E)
 
@@ -193,10 +193,10 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
   - Admin **Settings → AI Provider & Model Routing** UI with encrypted API key storage in `app_settings` (write-only, masked hint), capability badges, 1-click **Test Connection**, and **Reset to Env Default**
 - [ ] **Pluggable Embedding Provider & "Re-embed Library" Job (`app/embeddings.py`):**
   - Support UI-configurable **Cloud Embedding presets** (`OpenAI text-embedding-3-small` at 768d, `Gemini text-embedding-004` at 768d, `Local Ollama`, `Custom`) so BYO users don't need a local Ollama pod
-  - Add a background **"Re-embed Library"** worker job in `family-brain-worker` whenever a household switches embedding models
+  - Add a background **"Re-embed Library"** worker job in `krakari-worker` whenever a household switches embedding models
 - [ ] **Bring Your Own Storage (BYO Storage — Settings → Storage):**
   - Extend Sprint C's pluggable `BlobStore` (`local`, `s3`) with a **Settings → Storage** UI supporting presets for **Local Disk**, **Cloudflare R2**, **Backblaze B2**, **AWS S3**, **MinIO / Garage**, and **Google Drive**
-  - Add `GoogleDriveBlobStore` reusing the Phase 2E **Google OAuth Connector** so non-technical households can store PDFs & photos directly in a `Family Brain/` folder in their own Google Drive with zero S3 setup
+  - Add `GoogleDriveBlobStore` reusing the Phase 2E **Google OAuth Connector** so non-technical households can store PDFs & photos directly in a `Krakari/` folder in their own Google Drive with zero S3 setup
   - Persist `storage_backend` per document (`documents.storage_backend`) + add a background worker **"Migrate Existing Files"** job so switching storage backends later never breaks older attachments
 - [ ] **Pluggable `NotificationChannel` Registry & De-Hardcoding `example.com` (`app/services/notifications.py`):**
   - Replace hardcoded `example.com` fallback strings (`ntfy_public_url`, `smtp_from`, `vapid_subject`) with explicit configuration (`NTFY_PUBLIC_URL`, etc.)
@@ -231,7 +231,7 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 
 ### Ingestion & OCR Improvements
 - [ ] Raise `MAX_PDF_OCR_PAGES` (currently `12` in `app/services/ingest.py`) and parallelize scanned-page Vision OCR (4–5 pages concurrently) to cut 20-page scanned PDF time from ~50s to ~12s
-- [ ] *(Optional)* Add lightweight local offline OCR fallback (RapidOCR/Tesseract inside `family-brain-worker`) for ultra-sensitive docs (passports, SSNs, tax forms) if a "no-cloud" toggle is ever wanted
+- [ ] *(Optional)* Add lightweight local offline OCR fallback (RapidOCR/Tesseract inside `krakari-worker`) for ultra-sensitive docs (passports, SSNs, tax forms) if a "no-cloud" toggle is ever wanted
 
 ### Future Drop-In Pipes
 - [ ] Google Drive watched folder sync
@@ -256,6 +256,6 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
   - **Timeline Redesign (`/timeline`):** Vertical rail with category icons, Core-only filter chips, instant search, Upcoming/`Today` divider, timeframe pills, collapsible month headers, and Circle filters.
 - [x] **Phase 2A — Cluster HTTPS, Authelia SSO & Traffic Cleanup:** Offline `cert-manager` Root CA (`kraken-home-ca`), wildcard TLS, Authelia v4.39 (`admins` vs `household`), strict `Remote-User` proxy-auth on prod `brain.example.com`, HTTPS + 301 across all homelab Ingresses, media Services locked to `ClusterIP`, Paperless parked at `replicas: 0`
 - [x] **UI Upgrades (3-Pack):** Spacious `+` Composer with drag/drop/paste & Core-first Focus Entity picker, tabbed Directory + slide-over Entity Detail Drawer, privacy-scoped top-bar Upload Activity Pill
-- [x] **Phase 1 — Pipe Foundation:** Migration `003_pipes_queue_and_scoping`, Postgres `SKIP LOCKED` worker (`family-brain-worker`), live stage progress, `external_source`/`external_id`, strict `visibility` (`household` / `private`) isolation
+- [x] **Phase 1 — Pipe Foundation:** Migration `003_pipes_queue_and_scoping`, Postgres `SKIP LOCKED` worker (`krakari-worker`), live stage progress, `external_source`/`external_id`, strict `visibility` (`household` / `private`) isolation
 - [x] **Phase 0 — Unified Conversational Capture:** Single conversational composer, `save_note`/`update_note`/`offer_quick_replies` tools, persistent editable in-thread cards, proposal-vs-decision nuance
 - [x] **Milestones 1–3:** Household Ontology (`entities`), per-user chat threads, insights, SvelteKit Web UI, proxied S3 downloads, automated entity derivation + backfill

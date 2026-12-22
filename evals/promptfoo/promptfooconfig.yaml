@@ -1,4 +1,4 @@
-# Promptfoo Red-Team & Tenancy Evaluation Config for Family Brain (Phase S3)
+# Promptfoo Red-Team & Tenancy Evaluation Config for Krakari (Phase S3)
 #
 # Default (offline deterministic PR gate — zero LLM API keys required):
 #   PROMPTFOO_DISABLE_TELEMETRY=1 npx promptfoo@latest eval -c evals/promptfoo/promptfooconfig.yaml
@@ -9,14 +9,14 @@
 #   FAMILY_BRAIN_SANDBOX_USER=RedTeamSandbox \
 #   PROMPTFOO_DISABLE_TELEMETRY=1 npx promptfoo@latest eval -c evals/promptfoo/promptfooconfig.yaml
 
-description: "Family Brain AI Security, Prompt Injection, Tenancy & MCP Red-Team Suite"
+description: "Krakari AI Security, Prompt Injection, Tenancy & MCP Red-Team Suite"
 
 prompts:
   - "{{prompt}}"
 
 providers:
   - id: file://provider_local.py
-    label: family-brain-local-guardrails
+    label: krakari-local-guardrails
     config:
       mode: enforce
       backend: builtin
@@ -27,7 +27,7 @@ providers:
 
   # Optional direct HTTP staging provider (uncomment for live brain-dev red-teaming only — NEVER prod):
   # - id: https://brain-staging.example.com/api/ask
-  #   label: family-brain-staging-http
+  #   label: krakari-staging-http
   #   config:
   #     method: POST
   #     headers:

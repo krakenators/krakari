@@ -6,7 +6,7 @@ const THEME_STORAGE_KEY = 'fb_theme';
 
 class AppState {
 	currentUser = $state<string>('');
-	householdName = $state<string>('Family Brain');
+	householdName = $state<string>('Krakari');
 	currentUserCircles = $state<string[]>(['household']);
 	isAdmin = $state<boolean>(false);
 	availableCircles = $state<string[]>(['household', 'parents', 'private']);
@@ -61,7 +61,7 @@ class AppState {
 		try {
 			const status = await api.getAuthStatus();
 			this.authMode = status.auth_mode;
-			this.householdName = status.household_name || 'Family Brain';
+			this.householdName = status.household_name || 'Krakari';
 			this.needsSetup = status.needs_setup;
 			this.authenticated = status.authenticated;
 			if (this.authMode === 'builtin' && !this.authenticated) {

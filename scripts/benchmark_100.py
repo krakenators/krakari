@@ -1,4 +1,4 @@
-"""100-item end-to-end ingestion & RAG evaluation benchmark for Family Brain.
+"""100-item end-to-end ingestion & RAG evaluation benchmark for Krakari.
 
 Targets the isolated DEV instance (`brain-staging.example.com`) by default so
 production `family_brain` is never touched.
@@ -798,7 +798,7 @@ def run_evals(base_url: str, host: str) -> tuple[int, int]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="100-item Family Brain RAG benchmark")
+    parser = argparse.ArgumentParser(description="100-item Krakari RAG benchmark")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--host", default=DEFAULT_HOST_HEADER)
     parser.add_argument("--workers", type=int, default=4)

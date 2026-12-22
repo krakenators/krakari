@@ -973,7 +973,7 @@
 					type="button"
 					disabled={!canSubmit}
 					onclick={submitDraft}
-					aria-label={isDirectSave ? 'Save to Family Brain' : 'Send message'}
+					aria-label={isDirectSave ? 'Save to Krakari' : 'Send message'}
 					class="inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition active:scale-95 disabled:opacity-35 {isDirectSave
 						? 'bg-emerald-700 text-white hover:bg-emerald-800 dark:bg-emerald-500 dark:text-stone-950 dark:hover:bg-emerald-400'
 						: 'bg-stone-900 text-stone-50 hover:bg-stone-800 dark:bg-amber-600 dark:text-stone-950 dark:hover:bg-amber-500'}"

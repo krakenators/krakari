@@ -93,7 +93,7 @@ def _google_tool_specs() -> list[DiscoveredMCPTool]:
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Gmail search query (e.g. 'from:vet subject:Buddy' or 'label:FamilyBrain').",
+                        "description": "Gmail search query (e.g. 'from:vet subject:Buddy' or 'label:Krakari').",
                     },
                     "max_results": {
                         "type": "integer",

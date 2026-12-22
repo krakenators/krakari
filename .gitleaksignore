@@ -1,3 +1,4 @@
 # Verified Gitleaks false positives (exact commit:file:rule:line fingerprints).
-# Road-map prose false positive on generic-api-key rule.
-c39e4f5df98764bef0ca3f0ae9aa9113930b318c:docs/security-hardening-roadmap.md:generic-api-key:45
+# Road-map prose false positive on generic-api-key rule (also allowlisted in .gitleaks.toml).
+6f60ab1e584c76b800e01c2e51b2c405f7a1fcdb:docs/security-hardening-roadmap.md:generic-api-key:45
+6f60ab1e584c76b800e01c2e51b2c405f7a1fcdb:docs/security-hardening-roadmap.md:generic-api-key:49

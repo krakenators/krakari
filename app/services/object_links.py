@@ -1,6 +1,6 @@
 """Generalized Bi-Directional Internal Object Links & Context Dossier Aggregation.
 
-Provides typed live links across Family Brain objects (`list_item`, `task`, `document`,
+Provides typed live links across Krakari objects (`list_item`, `task`, `document`,
 `event`, `entity`, `recipe`, `kitchen_deal`, `pantry_item`).
 
 Key behaviors:

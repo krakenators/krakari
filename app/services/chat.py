@@ -1789,9 +1789,9 @@ def capture_in_thread(
                 "You can ask questions about it right here once it finishes."
             )
         elif only.deduplicated:
-            assistant_content = f"**{display_title}** is already saved in Family Brain."
+            assistant_content = f"**{display_title}** is already saved in Krakari."
         else:
-            assistant_content = f"Saved **{display_title}** to Family Brain{scope_note}."
+            assistant_content = f"Saved **{display_title}** to Krakari{scope_note}."
     else:
         queued_count = sum(1 for r in results if r.status in ("queued", "processing"))
         dedup_count = sum(1 for r in results if r.deduplicated)
@@ -1806,14 +1806,14 @@ def capture_in_thread(
                 "You can ask questions about them right here once they finish."
             )
         elif dedup_count == len(results):
-            assistant_content = f"All **{len(results)} files** are already saved in Family Brain."
+            assistant_content = f"All **{len(results)} files** are already saved in Krakari."
         elif queued_count > 0:
             assistant_content = (
                 f"Queued **{queued_count} of {len(results)} files** for background processing"
                 f"{f' ({dedup_count} already saved)' if dedup_count else ''}{scope_note}."
             )
         else:
-            assistant_content = f"Saved **{len(results)} files** to Family Brain{scope_note}."
+            assistant_content = f"Saved **{len(results)} files** to Krakari{scope_note}."
 
     assistant_meta: dict[str, Any] = {"captures": capture_dicts}
     if batch_id:

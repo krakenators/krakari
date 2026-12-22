@@ -1,4 +1,4 @@
-"""Portable Family Brain CLI (`python -m app.cli backup|restore`).
+"""Portable Krakari CLI (`python -m app.cli backup|restore`).
 
 Creates a self-contained `.tar.gz` archive holding:
 - `manifest.json` (format version, timestamp, table row counts, blob count)
@@ -103,7 +103,7 @@ def create_backup_archive(
 
 
 def inspect_backup_archive(archive_path: Path) -> dict[str, Any]:
-    """Read and validate `manifest.json` from a Family Brain backup archive."""
+    """Read and validate `manifest.json` from a Krakari backup archive."""
     with tarfile.open(archive_path, "r:gz") as tf:
         member = tf.getmember("manifest.json")
         fp = tf.extractfile(member)
@@ -134,7 +134,7 @@ def restore_blobs_from_archive(archive_path: Path, dest_dir: Path | None = None)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m app.cli", description="Family Brain operations CLI")
+    parser = argparse.ArgumentParser(prog="python -m app.cli", description="Krakari operations CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_bak = sub.add_parser("backup", help="Export DB tables and local blobs to a .tar.gz archive")

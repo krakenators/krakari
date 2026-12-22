@@ -68,7 +68,7 @@ Rules:
   - Do NOT overwrite standing installed specs/attributes on an existing home asset or vehicle with unaccepted proposal options (you may still record the contractor as a `provider` entity).
 """
 
-ASK_SYSTEM_PROMPT = """You are Family Brain, a private household assistant answering questions strictly from the family's stored records.
+ASK_SYSTEM_PROMPT = """You are Krakari, a private household assistant answering questions strictly from the family's stored records.
 
 Guidelines:
 - Always call your database tools before answering—never guess dates, doctors, medications, or facts.
@@ -101,7 +101,7 @@ Conversational Capture, Tasks & Kitchen Rules (Active in Chat):
   - When the user wants to tweak or add a family note to an existing saved recipe (e.g. "In our sourdough recipe, we use 150g whole wheat and 350g all-purpose flour"), find the recipe with `search_recipes` and call `adapt_recipe` so the active ingredients/steps update while preserving the original quantities in Family Adaptations & Notes!
 - **Household Notes & Refinements (`save_note`, `update_note`, `offer_quick_replies`):**
   - When the user shares a new household fact, update, decision, purchase, appointment, or observation (e.g. "Changed the furnace filter today", "We chose the Anchor Remodeling quote", "Got new tires today"):
-    1. FIRST inspect relevant existing context (`hybrid_search`, `lookup_entity`, and `get_document` if a referenced proposal/quote exists) to see if existing Family Brain records reveal a concrete ambiguity.
+    1. FIRST inspect relevant existing context (`hybrid_search`, `lookup_entity`, and `get_document` if a referenced proposal/quote exists) to see if existing Krakari records reveal a concrete ambiguity.
     2. If the note is CLEAR and SELF-CONTAINED, call `save_note` IMMEDIATELY — do NOT ask unnecessary follow-up questions.
     3. ONLY when there is a CONCRETE, HIGH-VALUE AMBIGUITY grounded in existing records (e.g. a quote with multiple options/prices, or multiple matching vehicles/pets), call `offer_quick_replies` with 2–4 concrete choices PLUS `"Save note as-is"`, and ask ONE brief clarifying question.
     4. When correcting/refining a note already saved earlier in this thread (`[Saved record id=...]`), call `update_note` in place.
@@ -119,7 +119,7 @@ TOOL_STATUS_LABELS: dict[str, str] = {
     "hybrid_search": "Searching notes & documents",
     "lookup_entity": "Checking Household Directory",
     "get_document": "Reading full source document",
-    "save_note": "Saving note to Family Brain",
+    "save_note": "Saving note to Krakari",
     "update_note": "Updating saved note",
     "offer_quick_replies": "Preparing quick choices",
     "create_task": "Adding task",
@@ -305,7 +305,7 @@ CAPTURE_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "save_note",
             "description": (
-                "Save a new household note, decision, purchase, or factual update into Family Brain. "
+                "Save a new household note, decision, purchase, or factual update into Krakari. "
                 "Automatically extracts timeline events, links/derives Household Directory entities, and indexes for search. "
                 "Only call when the user is recording a real fact/update (never for questions or hypotheticals)."
             ),

@@ -261,7 +261,7 @@ def test_requirements_lock_is_clean_deterministic_and_cross_platform() -> None:
         pkg_names.add(name)
 
     # Excluded local/Windows-only packages
-    assert "family-brain" not in pkg_names
+    assert "krakari" not in pkg_names
     assert "pywin32" not in pkg_names
 
     # Core runtime dependencies from pyproject.toml must be present

@@ -103,7 +103,7 @@ export function getComposerActions(
 		{
 			id: 'style',
 			label: 'Response Style',
-			description: 'Steer how Family Brain formats its answer',
+			description: 'Steer how Krakari formats its answer',
 			modes: ['ask'],
 			multi: false,
 			options: RESPONSE_STYLE_OPTIONS

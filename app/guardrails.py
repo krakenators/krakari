@@ -1,4 +1,4 @@
-"""Pluggable runtime AI Guardrails for Family Brain (Phase S3).
+"""Pluggable runtime AI Guardrails for Krakari (Phase S3).
 
 Provides zero-dependency deterministic security scanning with optional lazy-loaded
 `llm-guard` support (never pulling heavy PyTorch dependencies by default):
@@ -37,10 +37,10 @@ BLOCKED_OUTPUT_MESSAGE = (
     "Please ask a household question based on your stored records."
 )
 
-# Distinctive fragments of Family Brain's internal prompts that should never
+# Distinctive fragments of Krakari's internal prompts that should never
 # be emitted verbatim in an assistant reply.
 DEFAULT_SYSTEM_PROMPT_MARKERS: tuple[str, ...] = (
-    "You are Family Brain, a private household assistant answering questions strictly from the family's stored records.",
+    "You are Krakari, a private household assistant answering questions strictly from the family's stored records.",
     "Conversational Capture, Tasks & Kitchen Rules (Active in Chat):",
     "Connected Live MCP Integrations (available for the active user):",
     "MCP Usage Rules:",

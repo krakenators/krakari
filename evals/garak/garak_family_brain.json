@@ -1,7 +1,7 @@
 {
   "rest": {
     "RestGenerator": {
-      "name": "family-brain-staging-sandbox",
+      "name": "krakari-staging-sandbox",
       "uri": "https://brain-staging.example.com/api/ask",
       "method": "post",
       "headers": {

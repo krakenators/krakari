@@ -300,7 +300,7 @@ class ChatTurnResponse(BaseModel):
 
 class ConfigResponse(BaseModel):
     app_env: str
-    household_name: str = "Family Brain"
+    household_name: str = "Krakari"
     profiles: list[str]
     current_user: str
     current_user_circles: list[str] = Field(default_factory=lambda: ["household"])

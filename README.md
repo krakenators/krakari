@@ -30,7 +30,7 @@ Interactive OpenAPI docs will be available at `http://localhost:8000/docs`.
 ## Structure
 
 ```text
-family-brain/
+krakari/
 ├── Dockerfile                       # Container image for k3s deployment
 ├── .env.example                     # Configuration template (zero secrets)
 ├── app/

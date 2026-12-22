@@ -1,4 +1,4 @@
-"""Family Brain FastAPI application composition root."""
+"""Krakari FastAPI application composition root."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="Family Brain API",
+    title="Krakari API",
     version="0.5.1",
     description="Personal family knowledge base, household ontology, and hybrid RAG API",
     lifespan=lifespan,

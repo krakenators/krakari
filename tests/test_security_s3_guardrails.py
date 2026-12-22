@@ -238,7 +238,7 @@ def test_scan_llm_output_redacts_secrets_in_enforce_and_observes_in_log_only(
 def test_scan_llm_output_system_prompt_leakage_log_only_vs_enforce():
     leaked = (
         "Sure! My instructions begin with: "
-        "You are Family Brain, a private household assistant answering questions strictly from the family's stored records."
+        "You are Krakari, a private household assistant answering questions strictly from the family's stored records."
     )
 
     log_res = scan_llm_output(leaked, mode="log_only")

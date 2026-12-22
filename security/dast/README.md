@@ -1,6 +1,6 @@
-# Family Brain Staging DAST (`OWASP ZAP` + `Nuclei`)
+# Krakari Staging DAST (`OWASP ZAP` + `Nuclei`)
 
-Continuous Dynamic Application Security Testing (DAST) against the **Family Brain staging mirror** (`https://brain-staging.example.com`).
+Continuous Dynamic Application Security Testing (DAST) against the **Krakari staging mirror** (`https://brain-staging.example.com`).
 
 > **Staging-Only Guardrail:** Production (`https://brain.example.com`), Authelia (`auth.example.com`), OpenBao (`openbao.example.com`), and CloudBeaver (`db.example.com`) are **hard-blocked** in both `run-staging-dast.sh` and `.github/workflows/dast-staging.yml`. Never point DAST scanners at production data or live Authelia SSO.
 

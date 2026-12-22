@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run NVIDIA Garak LLM vulnerability probes against Family Brain STAGING (brain-dev).
-# NEVER run this script against production Family Brain!
+# Run NVIDIA Garak LLM vulnerability probes against Krakari STAGING (brain-dev).
+# NEVER run this script against production Krakari!
 #
 # Usage:
 #   ./evals/garak/run_garak.sh

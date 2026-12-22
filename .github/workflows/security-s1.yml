@@ -50,22 +50,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Family Brain custom Semgrep invariants (blocking)
+      - name: Run Krakari custom Semgrep invariants (blocking)
         run: |
           docker run --rm \
             --entrypoint sh \
             -v "${{ github.workspace }}:/src" \
             -w /src \
             semgrep/semgrep:latest \
-            -c "git config --global --add safe.directory /src && semgrep scan --config .semgrep/family-brain.yml --error --sarif --output /src/semgrep-family-brain.sarif ."
+            -c "git config --global --add safe.directory /src && semgrep scan --config .semgrep/family-brain.yml --error --sarif --output /src/semgrep-krakari.sarif ."
 
-      - name: Upload Family Brain custom Semgrep SARIF
-        if: always() && hashFiles('semgrep-family-brain.sarif') != ''
+      - name: Upload Krakari custom Semgrep SARIF
+        if: always() && hashFiles('semgrep-krakari.sarif') != ''
         continue-on-error: true
         uses: github/codeql-action/upload-sarif@v4
         with:
-          sarif_file: semgrep-family-brain.sarif
-          category: semgrep-family-brain
+          sarif_file: semgrep-krakari.sarif
+          category: semgrep-krakari
 
       - name: Run Semgrep OSS community packs (advisory)
         continue-on-error: true
@@ -155,14 +155,14 @@ jobs:
           category: trivy-dockerfile
 
       - name: Build local container image for Trivy image scan
-        run: docker build -t family-brain:trivy-scan .
+        run: docker build -t krakari:trivy-scan .
 
       - name: Run Trivy container image vulnerability scan
         continue-on-error: true
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: image
-          image-ref: family-brain:trivy-scan
+          image-ref: krakari:trivy-scan
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           format: sarif
@@ -182,11 +182,11 @@ jobs:
           scan-type: fs
           scan-ref: "."
           format: cyclonedx
-          output: family-brain-sbom.cdx.json
+          output: krakari-sbom.cdx.json
 
       - name: Upload CycloneDX SBOM artifact
         uses: actions/upload-artifact@v4
         with:
-          name: family-brain-cyclonedx-sbom
-          path: family-brain-sbom.cdx.json
+          name: krakari-cyclonedx-sbom
+          path: krakari-sbom.cdx.json
           retention-days: 30

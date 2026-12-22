@@ -42,7 +42,7 @@ SENSITIVE_DOMAINS: frozenset[str] = frozenset({"finance", "health"})
 # reading sensitive/private context in the same turn.
 DOWNGRADE_GUARDED_TOOLS: frozenset[str] = frozenset({"save_note", "create_task"})
 
-# Built-in tools that mutate Family Brain database state.
+# Built-in tools that mutate Krakari database state.
 DB_MUTATING_TOOLS: frozenset[str] = frozenset(
     {
         "save_note",
