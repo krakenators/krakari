@@ -12,8 +12,11 @@ class Settings(BaseSettings):
     family_profiles: str = "Alex,Sam"
     default_user: str = "Alex"
 
-    # Authentication mode: "dev_insecure" (LAN switcher), "proxy" (Authelia/Authentik), "builtin" (cookie sessions)
+    # Authentication mode: "dev_insecure" (LAN switcher), "proxy" (Authelia/Authentik),
+    # "cloudflare" (Cloudflare Access JWT), or "builtin" (cookie sessions).
     # Note: legacy `AUTH_REQUIRE_PROXY_HEADER=true` automatically activates "proxy" mode.
+    # When `CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD` are set, `Cf-Access-Jwt-Assertion` is also
+    # verified automatically in `proxy` and `dev_insecure` modes so Cloudflare Tunnel + LAN coexist.
     auth_mode: str = ""
     auth_require_proxy_header: bool = False
     auth_proxy_user_header: str = "Remote-User"
@@ -21,6 +24,9 @@ class Settings(BaseSettings):
     auth_trusted_proxies: str = ""  # Optional comma-separated CIDRs (e.g. "10.0.0.0/8,172.16.0.0/12")
     auth_session_ttl_days: int = 30
     auth_logout_url: str = ""
+    cf_access_team_domain: str = ""  # e.g. myteam.cloudflareaccess.com
+    cf_access_aud: str = ""  # Comma-separated Cloudflare Access Application AUD tag(s)
+    cf_access_email_map: str = ""  # Optional CSV email=username map (e.g. "alex@example.com=Alex")
 
     # PostgreSQL
     database_url: str = "postgresql://app:changeme@localhost:5432/family_brain"
@@ -112,11 +118,15 @@ class Settings(BaseSettings):
     @property
     def effective_auth_mode(self) -> str:
         explicit = (self.auth_mode or "").strip().lower()
-        if explicit in ("builtin", "proxy", "dev_insecure"):
+        if explicit in ("builtin", "proxy", "cloudflare", "dev_insecure"):
             return explicit
         if self.auth_require_proxy_header:
             return "proxy"
         return "dev_insecure"
+
+    @property
+    def cloudflare_access_configured(self) -> bool:
+        return bool((self.cf_access_team_domain or "").strip() and (self.cf_access_aud or "").strip())
 
     @property
     def effective_nomic_prefixes(self) -> bool:
