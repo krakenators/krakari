@@ -312,7 +312,7 @@ def get_valid_access_token(username: str, provider: str = "google") -> tuple[str
     try:
         tokens = json.loads(decrypt_secret(row["encrypted_tokens"]))
     except Exception as exc:
-        logger.warning("Failed to decrypt %s connector tokens for %s: %s", provider, username, exc)
+        logger.warning("Failed to decrypt %s connector payload for %s (%s)", provider, username, type(exc).__name__)
         return None
 
     access_token = str(tokens.get("access_token") or "")
@@ -353,7 +353,7 @@ def get_valid_access_token(username: str, provider: str = "google") -> tuple[str
                         (str(row["id"]),),
                     )
                     conn.commit()
-            logger.warning("Google token refresh failed for %s (%s)", username, resp.status_code)
+            logger.warning("Google OAuth refresh failed for %s (%s)", username, resp.status_code)
             return None
 
         refreshed = resp.json()
@@ -382,7 +382,7 @@ def get_valid_access_token(username: str, provider: str = "google") -> tuple[str
             conn.commit()
         return new_access, row
     except Exception as exc:
-        logger.warning("Google token refresh exception for %s: %s", username, exc)
+        logger.warning("Google OAuth refresh exception for %s (%s)", username, type(exc).__name__)
         return None
 
 

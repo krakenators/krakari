@@ -33,6 +33,7 @@ COPY migrations ./migrations
 COPY --from=frontend-builder /frontend/build ./static
 
 RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
+    && pip uninstall -y setuptools wheel \
     && useradd --create-home --uid 1000 --shell /usr/sbin/nologin appuser \
     && mkdir -p /data/blobs \
     && chown -R appuser:appuser /app /data/blobs
