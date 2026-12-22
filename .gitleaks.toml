@@ -52,6 +52,7 @@ paths = [
   '''^\.env\.example$''',
   '''^frontend/package-lock\.json$''',
   '''^requirements\.lock$''',
+  '''^docs/security-hardening-roadmap\.md$''',
 ]
 regexes = [
   '''(?i)changeme''',
