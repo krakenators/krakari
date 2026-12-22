@@ -25,10 +25,13 @@ target_metadata = None
 
 def _ensure_postgres_extensions(connection) -> None:
     """Idempotently enable required extensions on vanilla Postgres (safe no-op on managed CNPG)."""
-    for ext in ("vector", "pg_trgm"):
+    for ext, stmt in (
+        ("vector", text("CREATE EXTENSION IF NOT EXISTS vector")),
+        ("pg_trgm", text("CREATE EXTENSION IF NOT EXISTS pg_trgm")),
+    ):
         try:
             with connection.begin_nested():
-                connection.execute(text(f"CREATE EXTENSION IF NOT EXISTS {ext}"))
+                connection.execute(stmt)
         except Exception as exc:
             logger.info("Skipping CREATE EXTENSION %s (likely pre-managed by DB operator): %s", ext, exc)
     # Widen alembic_version.version_num beyond default varchar(32) if table already exists

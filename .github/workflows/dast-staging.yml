@@ -66,8 +66,10 @@ jobs:
 
       - name: Run OWASP ZAP against staging
         continue-on-error: true
+        env:
+          RUN_ACTIVE_SCAN: ${{ inputs.run_active_scan }}
         run: |
-          if [ "${{ inputs.run_active_scan }}" = "true" ]; then
+          if [ "${RUN_ACTIVE_SCAN}" = "true" ]; then
             docker run --rm --network host \
               -e TARGET_URL="${TARGET_URL}" \
               -e ZAP_REPORT_DIR="/zap/wrk/reports" \

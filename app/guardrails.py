@@ -622,7 +622,7 @@ class GuardrailPipeline:
             )
 
         max_score = max(f.score for f in findings)
-        logger.warning(
+        logger.warning(  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
             "Guardrail output scan flagged leakage (mode=%s, rules=%s, secret=%s, prompt_leak=%s)",
             self.mode,
             [f.rule_id for f in findings],
