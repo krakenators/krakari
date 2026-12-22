@@ -108,11 +108,11 @@ def api_send_test_notification(
     results = dispatch_to_user(
         username=user.username,
         kind="test",
-        title="Family Brain Test Notification",
-        text_body=f"Hi {user.username}! Your Family Brain notifications are working.",
+        title="Krakari Test Notification",
+        text_body=f"Hi {user.username}! Your Krakari notifications are working.",
         html_body=(
             f"<p>Hi <strong>{html.escape(user.username)}</strong>! "
-            "Your Family Brain notifications are configured and working.</p>"
+            "Your Krakari notifications are configured and working.</p>"
         ),
         priority=3,
         tags=["white_check_mark", "house"],
@@ -159,7 +159,7 @@ def _render_action_response(request: Request, result: dict[str, Any], status_cod
         content=(
             "<!doctype html><html><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>Family Brain</title></head>"
+            "<title>Krakari</title></head>"
             "<body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;"
             "background:#faf8f5;color:#1c1917;display:flex;align-items:center;justify-content:center;"
             "min-height:100vh;margin:0;padding:24px'>"
@@ -169,7 +169,7 @@ def _render_action_response(request: Request, result: dict[str, Any], status_cod
             f"<p style='margin:0 0 18px;font-size:16px'>{msg}</p>"
             "<a href='/' style='display:inline-block;padding:10px 18px;border-radius:999px;"
             "background:#1c1917;color:#fff;text-decoration:none;font-size:14px;font-weight:600'>"
-            "Open Family Brain</a></div></body></html>"
+            "Open Krakari</a></div></body></html>"
         ),
     )
 

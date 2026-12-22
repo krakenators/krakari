@@ -2,7 +2,7 @@
 
 Enqueues multi-file chat uploads (store circulars, cookbook photos, receipts, PDFs)
 into Garage S3 / BlobStore + Postgres `ingest_jobs` in < 300ms so the UI never blocks.
-`family-brain-worker` classifies and extracts in the background, updating both the
+`krakari-worker` classifies and extracts in the background, updating both the
 top-bar Activity Pill progress and the chat thread's assistant message in place.
 """
 
@@ -84,7 +84,7 @@ def enqueue_smart_capture(
 
     placeholder_reply = (
         f"Queued **{label}** — classifying and extracting in the background. "
-        "You can keep using Family Brain; this message will update automatically when ready."
+        "You can keep using Krakari; this message will update automatically when ready."
     )
 
     # Create user + placeholder assistant messages first so we can link assistant_message_id to the job

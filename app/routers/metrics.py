@@ -2,7 +2,7 @@
 
 SECURITY NOTE:
 `/metrics` is intended solely for in-cluster Prometheus scraping over the
-ClusterIP Service (`family-brain-api.family-rag.svc.cluster.local:8000`) via
+ClusterIP Service (`krakari-api.family-rag.svc.cluster.local:8000`) via
 a Kubernetes `ServiceMonitor`. Never expose `/metrics` publicly on Traefik
 Ingress without explicit internal IP allowlisting / auth.
 """

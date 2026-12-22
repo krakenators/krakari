@@ -1,8 +1,8 @@
-# Family Brain — Extensible Data Pipes, MCP & Per-User Scoping Architecture
+# Krakari — Extensible Data Pipes, MCP & Per-User Scoping Architecture
 
 > **Status:** Design / North-Star Specification (post-V1 Milestones 1–3)
 > **Repos:**
-> - Application & Migrations: `D:\Github\family-brain` (`https://github.com/your-org/family-brain`)
+> - Application & Migrations: `D:\Github\krakari` (`https://github.com/your-org/krakari`)
 > - Cluster Manifests (GitOps): `D:\Github\k3s-homelab` (`https://github.com/your-org/k3s-homelab`)
 >
 > **Companion Spec:** See [`webui-spec.md`](webui-spec.md) for V1 infrastructure, ontology, and UI foundations.
@@ -11,9 +11,9 @@
 
 ## 1. Design Philosophy
 
-As `family-brain` grows from manual notes and PDFs into a household knowledge hub fed by Google Calendar, Gmail, Google Drive, Paperless-ngx, Home Assistant, and future tools, **four rules keep the system simple and durable**:
+As `krakari` grows from manual notes and PDFs into a household knowledge hub fed by Google Calendar, Gmail, Google Drive, Paperless-ngx, Home Assistant, and future tools, **four rules keep the system simple and durable**:
 
-1. **Vendor-Agnostic Hub:** `family-brain` core never hardcodes vendor APIs (Google, Home Assistant, Paperless, etc.). It maintains only four universal primitives: **Documents + S3**, **Chunks (pgvector + FTS)**, **Events**, and **Ontology Entities**.
+1. **Vendor-Agnostic Hub:** `krakari` core never hardcodes vendor APIs (Google, Home Assistant, Paperless, etc.). It maintains only four universal primitives: **Documents + S3**, **Chunks (pgvector + FTS)**, **Events**, and **Ontology Entities**.
 2. **Two Standard Contracts at the Edges:** Every external integration plugs in as either a **Live MCP Server** (pull state / execute actions at chat time) or a **Stateless Ingest Connector** (push durable artifacts into `/api/ingest`).
 3. **Single-Glass UI (`brain.example.com`):** Users should not juggle five apps. Chat, Timeline, Library, Directory, and Insights automatically get smarter from every connected pipe without bespoke CRUD screens per domain (e.g. no rigid "Projects" or "Quotes" tables—rely on RAG + LLM + Ontology).
 4. **Strict GitOps & Zero-Secret Git:** Every connector, worker, and MCP server is declared in `k3s-homelab`, with all credentials managed in OpenBao and synced via External Secrets Operator (ESO).
@@ -30,7 +30,7 @@ As `family-brain` grows from manual notes and PDFs into a household knowledge hu
                       └────────────────────┬────────────────────┘
                                            │
                       ┌────────────────────▼────────────────────┐
-                      │         family-brain Core (Hub)         │
+                      │         krakari Core (Hub)         │
                       │                                         │
                       │  ┌─────────────┐     ┌───────────────┐  │
                       │  │ Agent Loop  │     │ Ingest Queue  │  │
@@ -64,8 +64,8 @@ As `family-brain` grows from manual notes and PDFs into a household knowledge hu
 | **Google Calendar** | **Live MCP** (read + confirmed write) | Schedules change constantly; mirroring 500 recurring events into Postgres creates stale copies and search noise. |
 | **Gmail — Ad-hoc lookup** (*"Did Anchor Remodeling reply today?"*) | **Live MCP** (read-only) | Instant live search across recent messages without polluting pgvector with inbox noise. |
 | **Gmail — Durable records** (quotes, invoices, vet/doctor summaries, school notices + PDF/photo attachments) | **Selective Sync → `/api/ingest`** | Permanently archives attachments in Garage S3, runs Vision OCR + LLM extraction, links to Ontology entities, and stays searchable even if deleted from Gmail. |
-| **Google Drive** (dedicated `Family Brain/` folder) | **Selective Sync → `/api/ingest`** (+ optional Live MCP browse) | Drop any PDF/doc into Drive and it lands in Library + Timeline automatically. |
-| **Paperless-ngx** | **Webhook → `/api/ingest`** *(already wired)* | Optional power-user scanner/archive companion that forwards OCR'd PDFs into `family-brain`. |
+| **Google Drive** (dedicated `Krakari/` folder) | **Selective Sync → `/api/ingest`** (+ optional Live MCP browse) | Drop any PDF/doc into Drive and it lands in Library + Timeline automatically. |
+| **Paperless-ngx** | **Webhook → `/api/ingest`** *(already wired)* | Optional power-user scanner/archive companion that forwards OCR'd PDFs into `krakari`. |
 | **Home Assistant / Tasks / Groceries** | **Live MCP** | Real-time sensor state and quick confirmed actions (*"Add furnace filters to the shopping list"*). |
 
 ### 2.1 Unified Conversational Capture & Persistent In-Thread Cards
@@ -76,7 +76,7 @@ Rather than splitting the UI into disconnected **`Ask`** threads and ephemeral *
 - **RAG-grounded clarification (generic, zero domain schemas):**
   1. Questions and hypotheticals (*"What if we pick Option 2?"*) are strictly read-only—never saved.
   2. Clear, self-contained facts (*"Changed the furnace filter today"*) call `save_note` immediately with zero extra friction.
-  3. Ambiguous updates grounded in existing Family Brain context—e.g., *"We chose the Anchor Remodeling quote"* when the stored PDF proposal has 3 price tiers, or *"Got new tires today"* when the Directory has 2 vehicles—trigger **one concise clarifying question** with 1-tap **Quick Reply Chips** (via `offer_quick_replies`) pulled directly from the matching document/directory plus `"Save note as-is"`.
+  3. Ambiguous updates grounded in existing Krakari context—e.g., *"We chose the Anchor Remodeling quote"* when the stored PDF proposal has 3 price tiers, or *"Got new tires today"* when the Directory has 2 vehicles—trigger **one concise clarifying question** with 1-tap **Quick Reply Chips** (via `offer_quick_replies`) pulled directly from the matching document/directory plus `"Save note as-is"`.
   4. Once answered, the agent saves one clean, complete record (with `related_document_id` linking back to the referenced proposal/doc).
 - **Persistent, live-editable in-thread cards:** Every note or file captured (whether via `save_note`, `update_note`, `Save verbatim`, or file/photo upload via `POST /api/threads/{id}/capture`) is stored in `chat_messages.metadata.captures` and live-hydrated on thread load (`get_thread`). Saved cards never vanish on refresh, remain editable in place inside the thread (either via inline Edit/Delete buttons or by replying *"Actually it was $195"* so the agent calls `update_note`), and stay in sync with **Library** and **Timeline**.
 - **Natural bridge to future MCP actions:** One natural utterance later on (*"We picked Anchor Remodeling's Landmark Pro tier for $16,800, install is Jan 15"*) can both save the finalized decision via `save_note` and offer a 1-tap confirmation card to add the install to Google Calendar via MCP.
@@ -86,7 +86,7 @@ Rather than splitting the UI into disconnected **`Ask`** threads and ephemeral *
 ## 3. Contract 1 — Live Tool Layer (Config-Driven MCP Client)
 
 ### 3.1 `app/mcp_client.py`
-`family-brain` embeds a lightweight, config-driven MCP Client built on the official Python `mcp` SDK (Streamable HTTP transport).
+`krakari` embeds a lightweight, config-driven MCP Client built on the official Python `mcp` SDK (Streamable HTTP transport).
 
 - **Configuration (`MCP_SERVERS_JSON` env / ConfigMap):**
   ```json
@@ -127,7 +127,7 @@ Rather than splitting the UI into disconnected **`Ask`** threads and ephemeral *
 Never firehose 100% of a Gmail inbox into pgvector—marketing promos, shipping alerts, and 2FA codes degrade RAG precision and saturate CPU embeddings.
 
 Automated connectors enforce a **two-stage filter**:
-1. **Source-Side Filter (Zero Cost):** Only sync emails matching an explicit Gmail label (e.g., `FamilyBrain`—applied manually or via Gmail filter rules for schools, doctors, vets, HOA, contractors, utilities, receipts) or a specific Drive folder (`Family Brain/`).
+1. **Source-Side Filter (Zero Cost):** Only sync emails matching an explicit Gmail label (e.g., `Krakari`—applied manually or via Gmail filter rules for schools, doctors, vets, HOA, contractors, utilities, receipts) or a specific Drive folder (`Krakari/`).
 2. **Optional LLM Triage Gate (Low Cost):** For broader feeds (e.g., primary inbox scan), run a fast classification prompt (*"Is this a durable household record—receipt, appointment, quote, warranty, school/medical/home notice—worth archiving? yes/no"*) before chunking, OCR, and embedding.
 
 ### 4.2 Parent/Child Attachment Unpacking
@@ -139,8 +139,8 @@ When an email arrives with PDF or image attachments:
 ### 4.3 Durable Postgres Ingest Queue + Dedicated Worker Pod
 Today, large file uploads run in an in-memory `threading.Thread(..., daemon=True)` inside the API pod. Before automated connectors drop multi-file batches, move async processing to a **Postgres-backed job queue** (zero extra infrastructure—no Redis/RabbitMQ/Kafka):
 
-- **Fast Accept Path (`family-brain-api`):** Streams file to Garage S3, writes `documents(status='queued')` + an `ingest_jobs` row, and returns immediately (`< 500 ms`).
-- **Dedicated Worker (`family-brain-worker`):** Uses the **exact same Docker image** (`ghcr.io/your-org/family-brain:latest`) with entrypoint `python -m app.worker`. Claims jobs with `SELECT ... FOR UPDATE SKIP LOCKED`, processes sequentially (or with bounded concurrency `WORKER_CONCURRENCY=1–2` so `ollama-embed` is never overwhelmed), updates live stage progress, and automatically retries transient failures with exponential backoff.
+- **Fast Accept Path (`krakari-api`):** Streams file to Garage S3, writes `documents(status='queued')` + an `ingest_jobs` row, and returns immediately (`< 500 ms`).
+- **Dedicated Worker (`krakari-worker`):** Uses the **exact same Docker image** (`ghcr.io/your-org/krakari:latest`) with entrypoint `python -m app.worker`. Claims jobs with `SELECT ... FOR UPDATE SKIP LOCKED`, processes sequentially (or with bounded concurrency `WORKER_CONCURRENCY=1–2` so `ollama-embed` is never overwhelmed), updates live stage progress, and automatically retries transient failures with exponential backoff.
 - **Live Stage Progress in UI:** The worker updates `progress_stage` and `progress_detail` (`extracting` → `ocr (page 2/2)` → `extracting_metadata` → `embedding (16/64)` → `completed`), so the UI card shows real progress instead of a generic spinner.
 
 ---
@@ -221,11 +221,11 @@ This is the backbone that lets Alex and Sam share one household brain while keep
 ### 6.1 Layer 1 — Real Authentication Boundary (Prerequisite for Private Data)
 Today (`app/auth.py`), `get_current_user()` checks `Remote-User` first and falls back to the client-supplied `X-Family-User` profile switcher.
 
-- **Before connecting private Gmail or personal calendars:** Place **Authentik** or **Authelia** forward-auth middleware on the Traefik Ingress for `brain.example.com`, and set `AUTH_REQUIRE_PROXY_HEADER=true` in `family-brain` config so `app/auth.py` trusts **only** the proxy-injected `Remote-User` header (ignoring any spoofed `X-Family-User` header).
+- **Before connecting private Gmail or personal calendars:** Place **Authentik** or **Authelia** forward-auth middleware on the Traefik Ingress for `brain.example.com`, and set `AUTH_REQUIRE_PROXY_HEADER=true` in `krakari` config so `app/auth.py` trusts **only** the proxy-injected `Remote-User` header (ignoring any spoofed `X-Family-User` header).
 - **Zero app rewrite:** Because every API route already resolves identity through `get_current_user()`, locking down auth requires changing only Traefik middleware + ~5 lines in `app/auth.py`.
 
 ### 6.2 Layer 2 — Credential Isolation (Per-User MCP & Connector Pods)
-For a household of 2–4 users, **pod-level secret isolation** is dramatically safer and simpler than building multi-tenant OAuth token vaults inside `family-brain`:
+For a household of 2–4 users, **pod-level secret isolation** is dramatically safer and simpler than building multi-tenant OAuth token vaults inside `krakari`:
 
 - **Shared Household Integrations (`scope: "household"`):**
   - Example: `google-mcp-family` (shared family calendar), `paperless`, `home-assistant-mcp`.
@@ -233,14 +233,14 @@ For a household of 2–4 users, **pod-level secret isolation** is dramatically s
   - Accessible to all household members.
 - **Personal Integrations (`scope: "personal"`, `owner_user: "Alex" | "Sam"`):**
   - Example: `google-mcp-alex` mounts **only** Kubernetes Secret `google-oauth-alex` (from OpenBao `secret/family-rag/connectors/google-alex`). `google-mcp-sam` mounts **only** `google-oauth-sam`.
-  - `family-brain`'s `MCPClientManager` filters available servers strictly by `server.scope == "household" or server.owner_user == current_user`.
+  - `krakari`'s `MCPClientManager` filters available servers strictly by `server.scope == "household" or server.owner_user == current_user`.
   - **Blast-radius guarantee:** Even a prompt injection inside a shared document during Sam's session **cannot** reach Alex's Gmail MCP server, because Alex's tools are not registered in Sam's agent loop and Alex's credentials are never loaded in that context.
 
 #### Practical Note on Google OAuth Refresh Tokens
 - **Google Workspace (custom domain):** Set the OAuth Consent Screen to **Internal** → refresh tokens do not expire. Hands-free forever.
 - **Personal `@gmail.com` accounts:** Google Cloud projects in **Testing** mode expire OAuth refresh tokens every **7 days**. Three clean options:
   1. **Lightweight 1-Click Reconnect in `brain.example.com`:** A small `/settings/connections` button triggers standard Google OAuth and writes refreshed tokens via OpenBao API (or an encrypted column using a key from OpenBao), alerting in the Insights Strip if a token needs a 2-second refresh.
-  2. **App Password + CalDAV/ICS Hybrid:** Use Gmail **IMAP + App Password** (never expires) for selective `FamilyBrain`-label ingestion, and CalDAV / private ICS feed for read-only Calendar sync.
+  2. **App Password + CalDAV/ICS Hybrid:** Use Gmail **IMAP + App Password** (never expires) for selective `Krakari`-label ingestion, and CalDAV / private ICS feed for read-only Calendar sync.
   3. **Verified/Production OAuth** (not usually worth Google's verification overhead for a homelab).
 
 ### 6.3 Layer 3 — Memory Visibility (`household` vs. `private`)
@@ -252,7 +252,7 @@ WHERE (d.visibility = 'household' OR d.owner_user = %(current_user)s)
 
 - **Default visibility rules:**
   - Manual notes/files via `brain.example.com` → `household` (with an optional **`Private` pill** in the `+` composer menu for surprises, personal health notes, or work memos).
-  - Gmail `FamilyBrain`-labeled sync → `household`.
+  - Gmail `Krakari`-labeled sync → `household`.
   - Personal inbox sync (if ever enabled beyond the shared label) → `private` by default, with a one-tap **"Share with Household"** action in the Source Drawer to promote any document to `household`.
 - **Entities (`entities` table):** Core household ontology stays shared (people, pets, cars, home, vendors). Private documents should not leak sensitive details into shared entity `description` / `attributes` during auto-enrichment (`upsert_derived_entities` is skipped or restricted when `visibility = 'private'`).
 
@@ -278,7 +278,7 @@ Because ingestion is queued in Postgres and adapters are isolated, each bottlene
 
 | Bottleneck | Current State | Future Scaling Lever |
 | :--- | :--- | :--- |
-| **API Responsiveness** | API + background threads in 1 pod | Split `family-brain-worker` Deployment (same image) so batch syncs never touch chat/UI latency. |
+| **API Responsiveness** | API + background threads in 1 pod | Split `krakari-worker` Deployment (same image) so batch syncs never touch chat/UI latency. |
 | **Embedding Throughput** | `ollama-embed` (`nomic-embed-text`, 2 CPU cores, ~8s/chunk) | Fine for 10–50 items/day. For multi-thousand-doc backfills: increase chunk size (`1000 → 1600`), add CPU threads, point `EMBEDDING_BASE_URL` at a Proxmox GPU VM, or swap `EmbeddingClient` to Gemini 768-d embeddings (same `vector(768)` column + 1 re-embed script). |
 | **LLM Extraction Quality** | `gemini-3.5-flash` via OpenBao `llm-creds` | Swappable via 1 OpenBao edit. Keep proposals/quotes clearly distinguished from completed work via extraction & ask prompt rules. |
 | **Storage Growth** | NAS Garage S3 (`family-docs`) + `k3s-01` 89 GB LVM | All heavy blobs (PDFs, photos, email attachments) live on NAS Garage S3, keeping CNPG Postgres lean and fast. |
@@ -292,8 +292,8 @@ Each phase ships independently, verifies on `brain-staging.example.com` (`script
 | Phase | Scope | Key Deliverables |
 | :--- | :--- | :--- |
 | **Phase 0 (Conversational Capture & Polish)** | Unified conversational UX + Persistent cards + Proposal nuance | Drop the split `Ask \| Save Note` wall in favor of one conversational composer; add `save_note`, `update_note`, and `offer_quick_replies` agent tools + `POST /api/documents/{id}/refine` + `POST /api/threads/{id}/capture`; persist & live-hydrate `CaptureResultCard`s inside `chat_messages` with inline note editing; distinguish proposals/quotes from confirmed work in `app/llm.py`. |
-| **Phase 1 — Pipe Foundation** | Migration `003` + Durable Queue + Worker + Visibility | `003_pipes_queue_and_scoping`, `app/worker.py`, `family-brain-worker` manifest in `k3s-homelab`, live stage progress on UI cards, `visibility`/`owner_user` SQL enforcement, `Private` pill in composer. |
+| **Phase 1 — Pipe Foundation** | Migration `003` + Durable Queue + Worker + Visibility | `003_pipes_queue_and_scoping`, `app/worker.py`, `krakari-worker` manifest in `k3s-homelab`, live stage progress on UI cards, `visibility`/`owner_user` SQL enforcement, `Private` pill in composer. |
 | **Phase 2 — Auth Gate + Generic MCP Client** | Secure identity + Live Google Calendar & Gmail | Authentik/Authelia forward-auth on Traefik (optional toggle for dev), `app/mcp_client.py`, per-user MCP server scoping, action confirmation cards for write tools, declarative Google MCP pod(s) in `k3s-homelab` (secrets in OpenBao). |
-| **Phase 3 — First Automated Ingest Pipe** | Selective Gmail Sync + Attachment Unpacking | Stateless `gmail-sync` CronJob syncing `FamilyBrain`-labeled emails + PDF/image attachments into `/api/ingest` using `external_source`/`external_id`/`parent_document_id` and `sync_cursors`. |
+| **Phase 3 — First Automated Ingest Pipe** | Selective Gmail Sync + Attachment Unpacking | Stateless `gmail-sync` CronJob syncing `Krakari`-labeled emails + PDF/image attachments into `/api/ingest` using `external_source`/`external_id`/`parent_document_id` and `sync_cursors`. |
 | **Phase 4 — Personalized Home & Connections UI** | Tailored relevance & observability | User-ranked `GET /api/insights` blending Postgres events + live Calendar MCP, `For Me` filter pill, and a lightweight Settings → Connections / Sync Health view. |
 | **Phase 5+ — Drop-In Expansion** | Additional pipes | Google Drive folder watcher, Home Assistant MCP, Email-to-Brain forwarder, iOS/Android Shortcuts—each added purely via config/manifests. |

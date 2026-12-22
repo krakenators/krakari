@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Family Brain Staging DAST Runner (OWASP ZAP + Nuclei)
+# Krakari Staging DAST Runner (OWASP ZAP + Nuclei)
 # ==============================================================================
 # Runs non-destructive DAST checks against STAGING (`https://brain-staging.example.com`)
 # and outputs SARIF, Markdown, and HTML reports.
@@ -157,7 +157,7 @@ echo "[INFO] Nuclei finished with exit code ${NUCLEI_EXIT}."
 # ------------------------------------------------------------------------------
 SUMMARY_MD="${REPORT_DIR}/dast-summary.md"
 cat > "${SUMMARY_MD}" <<EOF
-# Family Brain Staging DAST Summary
+# Krakari Staging DAST Summary
 
 - **Target:** \`${TARGET_URL}\`
 - **Timestamp (UTC):** $(date -u +"%Y-%m-%dT%H:%M:%SZ")

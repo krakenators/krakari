@@ -29,7 +29,7 @@ concurrency:
 jobs:
   dast-staging:
     name: OWASP ZAP + Nuclei Staging DAST
-    # Family Brain staging lives on private LAN / Tailscale (zero public ingress).
+    # Krakari staging lives on private LAN / Tailscale (zero public ingress).
     # Switch to `ubuntu-latest` + uncomment the ephemeral Tailscale step below if
     # running without a self-hosted LAN runner.
     runs-on: [self-hosted, linux, lan]

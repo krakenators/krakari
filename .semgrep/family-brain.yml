@@ -1,4 +1,4 @@
-# Family Brain — Custom Semgrep OSS Security Invariant Rules (Phase S1)
+# Krakari — Custom Semgrep OSS Security Invariant Rules (Phase S1)
 # Executed as a BLOCKING gate in .github/workflows/security-s1.yml.
 
 rules:
@@ -8,7 +8,7 @@ rules:
     message: >-
       FastAPI route `$FUNC` on `$ROUTER.$METHOD($PATH)` does not declare an
       authentication dependency (`get_user_context` or `get_current_user`).
-      Every non-public Family Brain endpoint must require authentication via
+      Every non-public Krakari endpoint must require authentication via
       `Depends(get_user_context)` or `Depends(get_current_user)`.
     metadata:
       category: security

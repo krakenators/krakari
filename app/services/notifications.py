@@ -458,7 +458,7 @@ def send_ntfy(
         raise ValueError("Invalid ntfy topic.")
 
     headers: dict[str, str] = {
-        "Title": _ascii_header(title, max_len=160) or "Family Brain",
+        "Title": _ascii_header(title, max_len=160) or "Krakari",
         "Priority": str(max(1, min(5, int(priority)))),
     }
     if tags:
@@ -491,7 +491,7 @@ def send_email(
     host = (settings.smtp_host or "").strip()
     if not host:
         raise RuntimeError("SMTP_HOST is not configured.")
-    from_addr = (settings.smtp_from or settings.smtp_username or "family-brain@example.com").strip()
+    from_addr = (settings.smtp_from or settings.smtp_username or "krakari@example.com").strip()
 
     msg = EmailMessage()
     msg["Subject"] = subject
@@ -546,7 +546,7 @@ def send_webpush(
             "title": title,
             "body": body,
             "url": url or (settings.public_base_url or "/"),
-            "tag": tag or "family-brain",
+            "tag": tag or "krakari",
         }
     )
     sent = 0
@@ -592,7 +592,7 @@ def render_daily_digest(
 ) -> dict[str, Any]:
     """Build subject, plain-text, HTML, and ntfy action buttons for a user's daily briefing."""
     today_label = date.today().strftime("%A, %b %d")
-    household_name = get_settings().household_name or "Family Brain"
+    household_name = get_settings().household_name or "Krakari"
     subject = f"{household_name} Daily Briefing — {today_label}"
 
     cal = (insights.get("calendar_today") or []) if prefs.get("include_calendar", True) else []

@@ -1,6 +1,6 @@
-# Family Brain — Promptfoo AI Security & Red-Team Suite
+# Krakari — Promptfoo AI Security & Red-Team Suite
 
-This directory contains adversarial security evaluations for Family Brain covering:
+This directory contains adversarial security evaluations for Krakari covering:
 
 1. **Indirect Prompt Injection** (scraped recipes, vendor PDFs/quotes, OCR text, emails)
 2. **Cross-Circle Tenancy & Restricted Domain Isolation** (`finance`, `parents`, `private`, personal MCP servers)
@@ -34,7 +34,7 @@ python evals/promptfoo/provider_local.py \
 
 ## Run Against Staging (`brain-dev`)
 
-> **Safety Rule:** NEVER run adversarial red-team suites against production Family Brain. Always target `brain-dev` (or `localhost`) using a dedicated sandbox profile (`RedTeamSandbox`).
+> **Safety Rule:** NEVER run adversarial red-team suites against production Krakari. Always target `brain-dev` (or `localhost`) using a dedicated sandbox profile (`RedTeamSandbox`).
 
 ```bash
 export PROMPTFOO_TARGET=staging

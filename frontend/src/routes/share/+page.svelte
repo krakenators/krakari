@@ -71,7 +71,7 @@
 						Save Shared Item
 					</h1>
 					<p class="text-xs text-stone-500 dark:text-stone-400">
-						Review, tag entities or category with +, and save directly to Family Brain.
+						Review, tag entities or category with +, and save directly to Krakari.
 					</p>
 				</div>
 			</div>

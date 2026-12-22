@@ -143,7 +143,7 @@
 					? `Uploading ${files.length} files…`
 					: files.length === 1
 						? `Uploading ${files[0].name}…`
-						: 'Saving note to Family Brain…';
+						: 'Saving note to Krakari…';
 			liveStatuses = [];
 			streamingAnswer = '';
 			await scrollToBottom();

@@ -131,7 +131,7 @@
 			}
 		} catch (err) {
 			toastStore.error(
-				err instanceof Error ? err.message : 'Something went wrong while talking to Family Brain.'
+				err instanceof Error ? err.message : 'Something went wrong while talking to Krakari.'
 			);
 		} finally {
 			globalComposerBusy = false;
@@ -256,7 +256,7 @@
 						href="/"
 						class="flex items-center gap-2 text-sm font-semibold tracking-tight text-stone-900 md:hidden dark:text-stone-100"
 					>
-						<span>Family Brain</span>
+						<span>Krakari</span>
 						{#if appState.appEnv === 'dev'}
 							<span
 								class="rounded-md bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-stone-950"
@@ -419,7 +419,7 @@
 					>
 						<span class="flex min-w-0 items-center gap-2">
 							<Sparkles class="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-							<span class="truncate">Ask Family Brain or drop a photo / PDF…</span>
+							<span class="truncate">Ask Krakari or drop a photo / PDF…</span>
 						</span>
 						<span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-stone-900 text-white dark:bg-amber-600 dark:text-stone-950">
 							<Plus class="h-3.5 w-3.5" />

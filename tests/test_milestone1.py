@@ -299,8 +299,8 @@ def test_api_threads_and_entities_routes_scoped_by_user() -> None:
 
 
 def test_spa_fallback_and_api_404(tmp_path: Path) -> None:
-    (tmp_path / "index.html").write_text("<html><body>Family Brain SPA</body></html>", encoding="utf-8")
-    (tmp_path / "manifest.webmanifest").write_text('{"name":"Family Brain"}', encoding="utf-8")
+    (tmp_path / "index.html").write_text("<html><body>Krakari SPA</body></html>", encoding="utf-8")
+    (tmp_path / "manifest.webmanifest").write_text('{"name":"Krakari"}', encoding="utf-8")
 
     with (
         patch("app.main.init_pool"),
@@ -310,15 +310,15 @@ def test_spa_fallback_and_api_404(tmp_path: Path) -> None:
         with TestClient(app) as client:
             root = client.get("/")
             assert root.status_code == 200
-            assert "Family Brain SPA" in root.text
+            assert "Krakari SPA" in root.text
 
             deep_link = client.get("/chat/12345")
             assert deep_link.status_code == 200
-            assert "Family Brain SPA" in deep_link.text
+            assert "Krakari SPA" in deep_link.text
 
             manifest = client.get("/manifest.webmanifest")
             assert manifest.status_code == 200
-            assert '"Family Brain"' in manifest.text
+            assert '"Krakari"' in manifest.text
 
             missing_api = client.get("/api/nonexistent-endpoint")
             assert missing_api.status_code == 404
@@ -607,7 +607,7 @@ def test_api_refine_and_thread_capture_routes() -> None:
             "id": uuid4(),
             "thread_id": thread_id,
             "role": "assistant",
-            "content": "Saved **Anchor Roof Decision** to Family Brain.",
+            "content": "Saved **Anchor Roof Decision** to Krakari.",
             "sources": [],
             "tool_calls": [],
             "metadata": {"captures": [fake_refined]},

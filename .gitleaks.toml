@@ -1,8 +1,8 @@
-# Family Brain — Gitleaks Secret Scanning Configuration (Phase S1)
+# Krakari — Gitleaks Secret Scanning Configuration (Phase S1)
 # Extends the upstream Gitleaks default ruleset with homelab/AI-specific rules
 # and explicit allowlists for test fixtures and documented placeholders.
 
-title = "Family Brain Gitleaks Configuration"
+title = "Krakari Gitleaks Configuration"
 
 [extend]
 useDefault = true

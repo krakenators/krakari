@@ -1,10 +1,10 @@
 # Google Calendar & Gmail Live MCP Setup Guide
 
-This guide connects **Alex's** and **Sam's** Google Calendar & Gmail accounts to Family Brain via isolated per-user MCP server pods (`google-mcp-alex` and `google-mcp-sam`) using [`taylorwilsdon/google_workspace_mcp`](https://github.com/taylorwilsdon/google_workspace_mcp) over Streamable HTTP.
+This guide connects **Alex's** and **Sam's** Google Calendar & Gmail accounts to Krakari via isolated per-user MCP server pods (`google-mcp-alex` and `google-mcp-sam`) using [`taylorwilsdon/google_workspace_mcp`](https://github.com/taylorwilsdon/google_workspace_mcp) over Streamable HTTP.
 
 ## Security & Isolation Architecture
 - **Pod-Level Credential Isolation:** `google-mcp-alex` mounts **only** `google-mcp-alex-creds` (from OpenBao `secret/family-rag/connectors/google-alex`). `google-mcp-sam` mounts **only** `google-mcp-sam-creds` (from OpenBao `secret/family-rag/connectors/google-sam`).
-- **Strict Per-User Tool Scoping:** Family Brain's `MCPClientManager` filters servers by `scope == "personal" and owner_user == current_user` using Authelia's verified `Remote-User` header. Sam's chat session never even sees Alex's Google MCP tools (and vice versa).
+- **Strict Per-User Tool Scoping:** Krakari's `MCPClientManager` filters servers by `scope == "personal" and owner_user == current_user` using Authelia's verified `Remote-User` header. Sam's chat session never even sees Alex's Google MCP tools (and vice versa).
 - **Read vs. Write Safety Rail:** Read tools (`get_events`, `search_gmail_messages`, `get_gmail_message_content`) run automatically in chat and power the Home Daily Briefing. Mutating tools (`create_event`, `modify_event`, `delete_event`, `send_gmail_message`, `draft_gmail_message`) **never execute silently** — they render an inline **Approve & Run / Cancel** card in chat.
 - **Dangerous tools hard-blocked:** `delete_gmail_message` and `batch_delete_gmail_messages` are excluded via `blocked_tools`.
 
@@ -12,7 +12,7 @@ This guide connects **Alex's** and **Sam's** Google Calendar & Gmail accounts to
 
 ## Step 1 — Create Google Cloud OAuth Credentials (5 minutes, Free)
 
-1. Go to [Google Cloud Console](https://console.cloud.google.com/) and create a project (e.g. `family-brain-homelab`).
+1. Go to [Google Cloud Console](https://console.cloud.google.com/) and create a project (e.g. `krakari-homelab`).
 2. Enable two APIs under **APIs & Services → Library**:
    - **Google Calendar API**
    - **Gmail API**
@@ -22,7 +22,7 @@ This guide connects **Alex's** and **Sam's** Google Calendar & Gmail accounts to
      - If you use personal **`@gmail.com`** accounts: choose **External** (stay in **Testing** mode — no Google verification needed) and add **both** Alex's and Sam's Gmail addresses under **Test users**.
 4. Create an OAuth Client under **APIs & Services → Credentials → Create Credentials → OAuth client ID**:
    - **Application type:** `Web application`
-   - **Name:** `Family Brain MCP`
+   - **Name:** `Krakari MCP`
    - **Authorized redirect URIs** (add both — you can share one OAuth Client ID/Secret across both pods, or create separate ones):
      - `https://mcp-alex.example.com/oauth2callback`
      - `https://mcp-sam.example.com/oauth2callback`
@@ -67,7 +67,7 @@ Both Ingresses sit behind **Authelia** + `kraken-home-ca` HTTPS and stay 100% pr
    - Set `replicas: 1` on `google-mcp-alex` (and `google-mcp-sam` when ready).
 2. In `k3s-homelab/apps/family-rag/mcp-config.yaml`:
    - Set `"enabled": true` and fill in your `user_email` for each server you enabled in `MCP_SERVERS_JSON`.
-3. Open a PR → merge → `kubectl apply -f apps/family-rag/google-mcp.yaml -f apps/family-rag/mcp-config.yaml` and restart `family-brain-api` / `family-brain-api-dev`.
+3. Open a PR → merge → `kubectl apply -f apps/family-rag/google-mcp.yaml -f apps/family-rag/mcp-config.yaml` and restart `krakari-api` / `krakari-api-dev`.
 
 ---
 

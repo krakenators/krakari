@@ -1,12 +1,12 @@
-# Self-Hosting Family Brain (Docker Compose Quickstart)
+# Self-Hosting Krakari (Docker Compose Quickstart)
 
-Family Brain runs as a single multi-arch container image (`linux/amd64` and `linux/arm64` — Raspberry Pi, Mac Mini, NUC, or Linux homelab) backed by PostgreSQL + `pgvector` and local file storage (no S3/MinIO or external SSO proxy required).
+Krakari runs as a single multi-arch container image (`linux/amd64` and `linux/arm64` — Raspberry Pi, Mac Mini, NUC, or Linux homelab) backed by PostgreSQL + `pgvector` and local file storage (no S3/MinIO or external SSO proxy required).
 
 ## 1. 60-Second Start
 
 ```bash
-git clone https://github.com/your-org/family-brain.git
-cd family-brain
+git clone https://github.com/your-org/krakari.git
+cd krakari
 cp .env.example .env
 # Edit .env and set POSTGRES_PASSWORD + LLM_API_KEY
 docker compose up -d
@@ -33,20 +33,20 @@ Open `http://localhost:8000` (or your LAN/Tailscale address). Because `AUTH_MODE
 Export all household database tables + local uploaded files into one `.tar.gz` archive:
 
 ```bash
-docker compose exec api python -m app.cli backup --output /tmp/family-brain-backup.tar.gz
-docker compose cp api:/tmp/family-brain-backup.tar.gz ./family-brain-backup.tar.gz
+docker compose exec api python -m app.cli backup --output /tmp/krakari-backup.tar.gz
+docker compose cp api:/tmp/krakari-backup.tar.gz ./krakari-backup.tar.gz
 ```
 
 Inspect a backup manifest or restore local blobs:
 
 ```bash
-python -m app.cli inspect --input ./family-brain-backup.tar.gz
-python -m app.cli restore-blobs --input ./family-brain-backup.tar.gz --dest /data/blobs
+python -m app.cli inspect --input ./krakari-backup.tar.gz
+python -m app.cli restore-blobs --input ./krakari-backup.tar.gz --dest /data/blobs
 ```
 
 ## 5. Health Probes & Pluggable PDF Backends
 
 - **Liveness:** `GET /health/live` (zero DB calls — prevents CrashLoopBackOff during brief DB restarts)
 - **Readiness:** `GET /health/ready` (verifies Postgres + storage)
-- **Worker heartbeat:** Touches `/tmp/family-brain-worker.heartbeat` on every poll loop
+- **Worker heartbeat:** Touches `/tmp/krakari-worker.heartbeat` on every poll loop
 - **PDF backend:** Defaults to `PDF_BACKEND=pymupdf` behind `app/pdf_extractors.py` (`PDFExtractor` protocol) so alternate parsers can be registered and swapped cleanly.

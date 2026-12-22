@@ -93,7 +93,7 @@
 			return;
 		}
 		if (typeof window === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
-			errorMsg = 'Web Push is not supported in this browser (on iOS, install Family Brain to Home Screen first).';
+			errorMsg = 'Web Push is not supported in this browser (on iOS, install Krakari to Home Screen first).';
 			return;
 		}
 		subscribingPush = true;
@@ -120,7 +120,7 @@
 			});
 			prefs.webpush_enabled = true;
 			await savePrefs();
-			statusMsg = 'This device is now subscribed to Family Brain PWA push notifications!';
+			statusMsg = 'This device is now subscribed to Krakari PWA push notifications!';
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'Failed to enable browser push.';
 		} finally {

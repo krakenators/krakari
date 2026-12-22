@@ -1,7 +1,7 @@
-# Family Brain — Comprehensive Software & Packaging Architecture Review (`v0.5.0`)
+# Krakari — Comprehensive Software & Packaging Architecture Review (`v0.5.0`)
 
 > **Date:** 2026-12-12  
-> **Audit Scope:** Full codebase inspection across `family-brain` (~12.4k LOC Python backend, Alembic migrations `001`–`005`, Svelte 5 / SvelteKit SPA) and `k3s-homelab/apps/family-rag` across four specialist review lenses: **Backend & DB**, **Frontend & UX**, **Security & Tenancy**, and **Packaging & DevOps**.
+> **Audit Scope:** Full codebase inspection across `krakari` (~12.4k LOC Python backend, Alembic migrations `001`–`005`, Svelte 5 / SvelteKit SPA) and `k3s-homelab/apps/family-rag` across four specialist review lenses: **Backend & DB**, **Frontend & UX**, **Security & Tenancy**, and **Packaging & DevOps**.
 
 ---
 
@@ -90,7 +90,7 @@ Five files currently hold **60% of the entire backend** (7,444 / 12,397 LOC):
 ## 3. Tier 2 — Packaging & Distribution Seams (Friends + Commercial Readiness)
 
 > [!WARNING]
-> **Commercial Distribution License Blocker:** `pymupdf` and `pymupdf4llm` ([`pyproject.toml`](../pyproject.toml#L16-L17)) are **AGPL-3.0**. If selling or distributing Family Brain closed-source, either purchase an Artifex commercial license or swap to MIT/Apache PDF tools (`pypdf` + `pdfplumber` / `pypdfium2`). Deciding this early avoids rewriting PDF extraction later.
+> **Commercial Distribution License Blocker:** `pymupdf` and `pymupdf4llm` ([`pyproject.toml`](../pyproject.toml#L16-L17)) are **AGPL-3.0**. If selling or distributing Krakari closed-source, either purchase an Artifex commercial license or swap to MIT/Apache PDF tools (`pypdf` + `pdfplumber` / `pypdfium2`). Deciding this early avoids rewriting PDF extraction later.
 
 ### The 7 Packaging Seams Needed for 1-Command `docker compose up` & Helm
 
@@ -102,7 +102,7 @@ Five files currently hold **60% of the entire backend** (7,444 / 12,397 LOC):
 | **4** | **Migration & DB Portability** | `001` omits `CREATE EXTENSION vector, pg_trgm` (crashes vanilla Postgres); API + Worker `initContainers` race on `alembic upgrade head` with no advisory lock. | Add idempotent extension creation, wrap `alembic/env.py` in `pg_advisory_lock(hashtext('family_brain_alembic'))`, load `get_settings()` in `env.py`, and test migrations against a real `pgvector/pgvector` container in CI. |
 | **5** | **Embedding & Model Flexibility** | `EmbeddingClient.dimensions` is dead code ([`app/embeddings.py`](../app/embeddings.py#L12)); `EMBEDDING_USE_NOMIC_PREFIXES` defaults `True`; Ollama has no auto-pull; embedder outage = HTTP 500. | Pass `dimensions=768` for OpenAI/Gemini Matryoshka models (lets low-RAM Pi users skip Ollama completely!), auto-detect Nomic prefixes, add Ollama auto-pull init step in Compose/Helm, add FTS-only fallback when embedder is down, and track LLM `usage` tokens for cost visibility. |
 | **6** | **Container, Multi-Arch & Probes** | `Dockerfile` runs as `root`, lacks `.dockerignore` & `HEALTHCHECK`, installs pip *after* `COPY app/`; CI builds `amd64` only (no Raspberry Pi / Mac Mini `arm64`) and has no lockfile or `ruff`; K8s `livenessProbe` hits DB `/health` (CrashLoop risk during Postgres blip) while worker has no probe and 30s grace period. | Add `.dockerignore`, non-root `appuser`, `HEALTHCHECK`, `uv.lock`/pinned deps, `linux/amd64,linux/arm64` builds + PR Docker build check + `ruff`, split `/health/live` vs `/health/ready` + `/api/system/status`, add worker heartbeat + `terminationGracePeriodSeconds: 180`. |
-| **7** | **Real PWA & Portable Backup CLI** | No `service-worker.ts` (so Android `share_target` `/share` and offline grocery checklists don't work); iOS Safari auto-zooms `< 16px` inputs; backups are CNPG-only and omit S3 blobs. | Add `src/service-worker.ts` + fix `manifest.webmanifest` + 16px mobile inputs; ship first-class `docker-compose.yml` + `python -m app.cli backup/restore` (DB + blobs tarball with manifest) + parameterized Helm chart (`charts/family-brain/`). |
+| **7** | **Real PWA & Portable Backup CLI** | No `service-worker.ts` (so Android `share_target` `/share` and offline grocery checklists don't work); iOS Safari auto-zooms `< 16px` inputs; backups are CNPG-only and omit S3 blobs. | Add `src/service-worker.ts` + fix `manifest.webmanifest` + 16px mobile inputs; ship first-class `docker-compose.yml` + `python -m app.cli backup/restore` (DB + blobs tarball with manifest) + parameterized Helm chart (`charts/krakari/`). |
 
 ---
 

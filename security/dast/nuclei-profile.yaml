@@ -1,5 +1,5 @@
 # ==============================================================================
-# ProjectDiscovery Nuclei Profile — Family Brain STAGING ONLY
+# ProjectDiscovery Nuclei Profile — Krakari STAGING ONLY
 # ==============================================================================
 # Usage:
 #   nuclei -config security/dast/nuclei-profile.yaml \

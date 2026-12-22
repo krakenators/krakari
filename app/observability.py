@@ -1,4 +1,4 @@
-"""Zero-dependency Prometheus metrics exposition & structured JSON logging for Family Brain.
+"""Zero-dependency Prometheus metrics exposition & structured JSON logging for Krakari.
 
 Exposes thread-safe counters and histograms in Prometheus text exposition format
 (`text/plain; version=0.0.4`) without pulling in heavy external dependencies,
@@ -196,18 +196,18 @@ class _HistogramMetric:
 
 
 class MetricsRegistry:
-    """Thread-safe registry for all Family Brain Prometheus metrics."""
+    """Thread-safe registry for all Krakari Prometheus metrics."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.http_requests_total = _CounterMetric(
             "family_brain_http_requests_total",
-            "Total HTTP requests handled by Family Brain API.",
+            "Total HTTP requests handled by Krakari API.",
             ("method", "route", "status_class"),
         )
         self.http_request_duration_seconds = _HistogramMetric(
             "family_brain_http_request_duration_seconds",
-            "HTTP request latency in seconds for Family Brain API.",
+            "HTTP request latency in seconds for Krakari API.",
             ("method", "route"),
             buckets=HTTP_DURATION_BUCKETS,
         )

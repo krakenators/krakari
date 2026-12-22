@@ -50,4 +50,4 @@ jobs:
         continue-on-error: true
         with:
           sarif_file: results.sarif
-          category: checkov-iac-family-brain
+          category: checkov-iac-krakari

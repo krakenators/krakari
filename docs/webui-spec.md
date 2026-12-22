@@ -1,8 +1,8 @@
-# Family Brain — Web UI, Household Ontology & Chat History Specification
+# Krakari — Web UI, Household Ontology & Chat History Specification
 
 > **Purpose:** Build-ready handoff specification for the next implementation session.
 > **Repos:**
-> - Application & Migrations: `D:\Github\family-brain` (`https://github.com/your-org/family-brain`)
+> - Application & Migrations: `D:\Github\krakari` (`https://github.com/your-org/krakari`)
 > - Cluster Manifests: `D:\Github\k3s-homelab` (`https://github.com/your-org/k3s-homelab`)
 
 ---
@@ -19,7 +19,7 @@ Do **not** re-provision these unless explicitly requested—they are already liv
 | **Object Storage (NAS Garage S3)** | `http://192.0.2.20:3900` (bucket `family-docs`) | Isolated via `S3_PREFIX=prod` (`prod/uploads/...`) and `S3_PREFIX=dev` (`dev/uploads/...`). |
 | **Secrets Pipeline** | OpenBao (`openbao.example.com`) → ESO (`openbao-backend`) | Syncs `garage-backup-creds`, `garage-app-creds`, `ghcr-pull-secret`, `llm-creds`. Zero plaintext secrets in Git. |
 | **Prod / Dev Ingresses** | `http://brain.example.com` (prod) / `http://brain-staging.example.com` (dev) | Traefik Ingress on `192.0.2.10`. CloudBeaver DB UI at `http://db.example.com`. |
-| **CI/CD** | `.github/workflows/docker.yml` | Runs `pytest` and builds/pushes private `ghcr.io/your-org/family-brain:latest`. |
+| **CI/CD** | `.github/workflows/docker.yml` | Runs `pytest` and builds/pushes private `ghcr.io/your-org/krakari:latest`. |
 | **Regression Benchmark** | `scripts/benchmark_100.py --eval-only` | Currently scores **8/8 (100%)** against `brain-staging.example.com`. Must stay **8/8** after backend changes. |
 
 ---
@@ -177,22 +177,22 @@ Keep all existing endpoints working (or mount cleanly under `/api/*` with root a
 ### 6.1 Stack & Single-Container Packaging
 * **Framework:** **SvelteKit 2 + Svelte 5** (TypeScript) + **Tailwind CSS v4** + `@sveltejs/adapter-static` (SPA mode, `fallback: 'index.html'`).
 * **Single-Container Build (Zero extra k3s pods or CORS rules):**
-  * Update `D:\Github\family-brain\Dockerfile` to a 2-stage build:
+  * Update `D:\Github\krakari\Dockerfile` to a 2-stage build:
     1. `node:22-slim`: `npm ci && npm run build` inside `frontend/` → outputs `frontend/build/`.
     2. `python:3.12-slim`: installs Python deps, copies `app/`, `alembic/`, `migrations/`, and copies `frontend/build/` → `/app/static/`.
   * FastAPI mounts API routes under `/api/*` (preserving existing `/health`, `/ask`, `/ingest/*`, `/search`, `/people`, `/documents`, `/events` routes for CLI/benchmark compatibility) and serves `/app/static/index.html` as SPA fallback for browser routes (`/`, `/timeline`, `/library`, `/directory`, `/chat/*`).
-* **CI/CD Update (`.github/workflows/docker.yml`):** Add a frontend check job (`npm ci && npm run check && npm run build`) alongside `pytest` before building/pushing `ghcr.io/your-org/family-brain:latest`.
+* **CI/CD Update (`.github/workflows/docker.yml`):** Add a frontend check job (`npm ci && npm run check && npm run build`) alongside `pytest` before building/pushing `ghcr.io/your-org/krakari:latest`.
 * **k3s Env Var Addition (`k3s-homelab`):** Add `APP_ENV: "prod"` in `apps/family-rag/api.yaml` and `APP_ENV: "dev"` in `apps/family-rag/dev-env.yaml`.
 
 ### 6.2 Proposed `frontend/` Directory Layout
 ```text
-family-brain/
+krakari/
 └── frontend/
     ├── package.json
     ├── svelte.config.js               # adapter-static with fallback: 'index.html'
     ├── vite.config.ts                 # dev proxy /api -> http://localhost:8000
     ├── static/
-    │   ├── manifest.webmanifest       # PWA metadata ("Family Brain")
+    │   ├── manifest.webmanifest       # PWA metadata ("Krakari")
     │   └── icons/                     # App icons (192x192, 512x512)
     └── src/
         ├── app.html

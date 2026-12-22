@@ -112,7 +112,7 @@ def test_send_ntfy_and_dispatch_to_user_multi_channel(monkeypatch):
         with patch("app.services.notifications.httpx.post", return_value=mock_resp) as mock_post:
             send_ntfy(
                 topic="family-alex",
-                title="Family Brain Daily Briefing — Monday 🍓",
+                title="Krakari Daily Briefing — Monday 🍓",
                 message="Hello",
                 priority=4,
                 tags=["bell"],
@@ -123,7 +123,7 @@ def test_send_ntfy_and_dispatch_to_user_multi_channel(monkeypatch):
             assert url == "http://ntfy.monitoring.svc.cluster.local/family-alex"
             assert mock_post.call_args.kwargs["follow_redirects"] is False
             sent_headers = mock_post.call_args.kwargs["headers"]
-            assert sent_headers["Title"] == "Family Brain Daily Briefing - Monday"
+            assert sent_headers["Title"] == "Krakari Daily Briefing - Monday"
             assert all(ord(c) < 128 for v in sent_headers.values() for c in v)
 
         prefs = {

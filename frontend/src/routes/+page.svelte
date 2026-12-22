@@ -120,7 +120,7 @@
 				}
 			});
 		} catch (err) {
-			errorMsg = err instanceof Error ? err.message : 'Something went wrong while talking to Family Brain.';
+			errorMsg = err instanceof Error ? err.message : 'Something went wrong while talking to Krakari.';
 			pendingQuestion = null;
 			liveStatuses = [];
 			streamingAnswer = '';
@@ -152,7 +152,7 @@
 				? `Uploading ${files.length} files…`
 				: files.length === 1
 					? `Uploading ${files[0].name}…`
-					: 'Saving note to Family Brain…';
+					: 'Saving note to Krakari…';
 		liveStatuses = [];
 		streamingAnswer = '';
 		await scrollToBottom();

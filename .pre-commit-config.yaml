@@ -1,4 +1,4 @@
-# Family Brain — Pre-Commit Security & Hygiene Hooks (Phase S1)
+# Krakari — Pre-Commit Security & Hygiene Hooks (Phase S1)
 # Install locally with: pip install pre-commit && pre-commit install
 
 repos:

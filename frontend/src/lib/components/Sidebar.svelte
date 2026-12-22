@@ -126,7 +126,7 @@
 			>
 				<Sparkles class="h-4 w-4" />
 			</span>
-			<span>Family Brain</span>
+			<span>Krakari</span>
 		</a>
 		{#if mobile}
 			<button

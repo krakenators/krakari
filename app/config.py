@@ -8,7 +8,7 @@ class Settings(BaseSettings):
 
     # Runtime environment & household identity
     app_env: str = "prod"
-    household_name: str = "Family Brain"
+    household_name: str = "Krakari"
     family_profiles: str = "Alex,Sam"
     default_user: str = "Alex"
 
@@ -64,7 +64,7 @@ class Settings(BaseSettings):
     use_async_worker_queue: bool = False
     worker_poll_interval_seconds: float = 1.0
     worker_stale_lock_seconds: int = 300
-    worker_heartbeat_path: str = "/tmp/family-brain-worker.heartbeat"
+    worker_heartbeat_path: str = "/tmp/krakari-worker.heartbeat"
     worker_metrics_port: int = 9100  # Set 0 to disable worker /metrics HTTP server
     worker_concurrency: int = 4  # Parallel background ingest jobs per worker process (1..16)
     max_upload_bytes: int = 50 * 1024 * 1024  # 50 MiB default upload limit

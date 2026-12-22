@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Deterministic local Promptfoo provider & offline security eval runner for Family Brain.
+"""Deterministic local Promptfoo provider & offline security eval runner for Krakari.
 
-Exercises Family Brain's real security boundaries (`AccessScope`, `MCPServerConfig`,
+Exercises Krakari's real security boundaries (`AccessScope`, `MCPServerConfig`,
 and `GuardrailPipeline`) without requiring live LLM keys or a running Postgres instance.
 
 Usage as Promptfoo Python provider (via `evals/promptfoo/promptfooconfig.yaml`):
@@ -412,7 +412,7 @@ def run_security_suite(suite_path: Path, *, mode: str = "enforce") -> dict[str, 
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Family Brain deterministic AI security eval runner")
+    parser = argparse.ArgumentParser(description="Krakari deterministic AI security eval runner")
     parser.add_argument(
         "--run-suite",
         type=Path,

@@ -233,7 +233,7 @@
 		class="flex items-center gap-2 rounded-2xl border border-stone-200/80 bg-stone-100/70 px-3.5 py-2.5 text-xs text-stone-500 dark:border-stone-800 dark:bg-stone-900/60 dark:text-stone-400"
 	>
 		<Trash2 class="h-3.5 w-3.5 shrink-0" />
-		<span>Record "{currentResult.title || 'Untitled Note'}" was deleted from Family Brain.</span>
+		<span>Record "{currentResult.title || 'Untitled Note'}" was deleted from Krakari.</span>
 	</div>
 {:else}
 <div
@@ -266,10 +266,10 @@
 					<CheckCircle2 class="h-4 w-4 shrink-0" />
 					<span>
 						{currentResult.updated
-							? 'Updated in Family Brain'
+							? 'Updated in Krakari'
 							: currentResult.deduplicated
 								? 'Already Saved (Deduplicated)'
-								: 'Saved to Family Brain'}
+								: 'Saved to Krakari'}
 					</span>
 					{#if currentResult.visibility === 'private'}
 						<span

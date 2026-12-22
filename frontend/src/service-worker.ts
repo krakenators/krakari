@@ -6,7 +6,7 @@
 import { build, files, version } from '$service-worker';
 
 const sw = self as unknown as ServiceWorkerGlobalScope;
-const CACHE_NAME = `family-brain-static-${version}`;
+const CACHE_NAME = `krakari-static-${version}`;
 const STATIC_ASSETS = new Set([...build, ...files]);
 
 sw.addEventListener('install', (event) => {
@@ -58,7 +58,7 @@ sw.addEventListener('fetch', (event) => {
 		event.respondWith(
 			fetch(request).catch(async () => {
 				const fallback = await caches.match('/index.html');
-				return fallback || new Response('Offline — reconnect to reach Family Brain.', { status: 503 });
+				return fallback || new Response('Offline — reconnect to reach Krakari.', { status: 503 });
 			})
 		);
 	}
@@ -72,12 +72,12 @@ sw.addEventListener('push', (event) => {
 	} catch {
 		data = { body: event.data ? event.data.text() : '' };
 	}
-	const title = data.title || 'Family Brain';
+	const title = data.title || 'Krakari';
 	const options: NotificationOptions = {
 		body: data.body || 'You have a new household update.',
 		icon: '/icons/icon-192.png',
 		badge: '/icons/icon-192.png',
-		tag: data.tag || 'family-brain',
+		tag: data.tag || 'krakari',
 		data: { url: data.url || '/' }
 	};
 	event.waitUntil(sw.registration.showNotification(title, options));

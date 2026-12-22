@@ -127,7 +127,7 @@ def test_file_preview_forces_attachment_and_sandbox_for_html_and_svg(monkeypatch
     fake_row = {
         "id": uuid4(),
         "title": "Evil HTML",
-        "s3_bucket": "family-brain",
+        "s3_bucket": "krakari",
         "s3_key": "uploads/evil.html",
         "mime_type": "text/html",
         "metadata": {"original_filename": "evil.html"},

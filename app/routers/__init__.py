@@ -1,1 +1,1 @@
-"""Domain-scoped FastAPI routers for Family Brain."""
+"""Domain-scoped FastAPI routers for Krakari."""

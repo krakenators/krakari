@@ -1,4 +1,4 @@
-# Checkov IaC Security Configuration for Family Brain
+# Checkov IaC Security Configuration for Krakari
 # Phase S2: Advisory mode initially (`soft-fail: true`) with SARIF upload.
 # Flip `soft-fail: false` once non-root Dockerfile & container hardening (Phase S1/S2) are merged.
 branch: main
