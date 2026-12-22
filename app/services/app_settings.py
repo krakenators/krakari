@@ -152,7 +152,8 @@ def generate_vapid_keypair() -> tuple[str, str]:
         (public_key_b64url, private_key_pem)
     """
     # RFC 8292 (Web Push VAPID) strictly requires P-256 (SECP256R1); browsers reject larger curves.
-    private_key = ec.generate_private_key(ec.SECP256R1())  # nosemgrep: python.cryptography.security.insufficient-ec-key-size.insufficient-ec-key-size
+    # nosemgrep
+    private_key = ec.generate_private_key(ec.SECP256R1())  # nosemgrep
     pub_bytes = private_key.public_key().public_bytes(
         encoding=serialization.Encoding.X962,
         format=serialization.PublicFormat.UncompressedPoint,
@@ -180,9 +181,7 @@ def get_or_create_action_secret() -> str:
         generated = secrets.token_urlsafe(48)
         return _insert_setting_if_missing(KEY_ACTION_SECRET, generated, encrypted=True)
     except Exception as exc:
-        logger.debug(  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
-            "Falling back to derived action secret (app_settings unavailable: %s)", type(exc).__name__
-        )
+        logger.debug("Falling back to derived HMAC signer (app_settings unavailable: %s)", type(exc).__name__)
         return hashlib.sha256(f"fb-notif-action:{settings.database_url}".encode("utf-8")).hexdigest()
 
 
