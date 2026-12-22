@@ -19,6 +19,12 @@ from fastapi import Cookie, Header, HTTPException, Request
 
 from app.config import get_settings
 from app.services.auth_sessions import SESSION_COOKIE_NAME, resolve_session_username
+from app.services.cloudflare_access import (
+    CloudflareAccessError,
+    parse_csv_set,
+    resolve_cloudflare_username,
+    verify_cloudflare_access_jwt,
+)
 from app.services.household import (
     MemberDeactivatedError,
     list_active_profile_names,
@@ -76,15 +82,58 @@ def normalize_user(raw_user: str | None) -> str:
     return candidate
 
 
+def _resolve_cloudflare_context(cf_jwt: str) -> UserContext:
+    settings = get_settings()
+    try:
+        claims = verify_cloudflare_access_jwt(
+            cf_jwt,
+            team_domain=settings.cf_access_team_domain,
+            allowed_auds=parse_csv_set(settings.cf_access_aud),
+        )
+        raw_user = resolve_cloudflare_username(claims, settings.cf_access_email_map)
+    except CloudflareAccessError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    username = normalize_user(raw_user)
+    try:
+        circles, is_admin = resolve_user_circles(username, proxy_groups=None)
+    except MemberDeactivatedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return UserContext(
+        username=username,
+        circles=circles,
+        is_admin=is_admin,
+        auth_mode="cloudflare",
+    )
+
+
 def get_user_context(
     request: Request = None,  # type: ignore[assignment]
     remote_user: str | None = Header(default=None, alias="Remote-User"),
     remote_groups: str | None = Header(default=None, alias="Remote-Groups"),
+    cf_access_jwt: str | None = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
+    cf_authorization: str | None = Cookie(default=None, alias="CF_Authorization"),
     x_family_user: str | None = Header(default=None, alias="X-Family-User"),
     fb_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
 ) -> UserContext:
     settings = get_settings()
     mode = settings.effective_auth_mode
+    raw_cf_hdr = cf_access_jwt if isinstance(cf_access_jwt, str) else ""
+    raw_cf_cookie = cf_authorization if isinstance(cf_authorization, str) else ""
+    cf_token = (raw_cf_hdr or raw_cf_cookie).strip()
+
+    if mode == "cloudflare":
+        if not cf_token:
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication required (missing Cf-Access-Jwt-Assertion header).",
+            )
+        return _resolve_cloudflare_context(cf_token)
+
+    # Dual-path support: when Cloudflare Access is configured alongside proxy/dev_insecure,
+    # cryptographically verify any presented Cloudflare JWT (fail-closed if invalid).
+    if cf_token and settings.cloudflare_access_configured:
+        return _resolve_cloudflare_context(cf_token)
 
     if mode == "proxy":
         if request is not None and settings.auth_trusted_proxies.strip():
@@ -159,6 +208,8 @@ def get_user_context(
 def get_current_user(
     request: Request = None,  # type: ignore[assignment]
     remote_user: str | None = Header(default=None, alias="Remote-User"),
+    cf_access_jwt: str | None = Header(default=None, alias="Cf-Access-Jwt-Assertion"),
+    cf_authorization: str | None = Cookie(default=None, alias="CF_Authorization"),
     x_family_user: str | None = Header(default=None, alias="X-Family-User"),
     fb_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
 ) -> str:
@@ -166,6 +217,8 @@ def get_current_user(
         request=request,
         remote_user=remote_user,
         remote_groups=None,
+        cf_access_jwt=cf_access_jwt,
+        cf_authorization=cf_authorization,
         x_family_user=x_family_user,
         fb_session=fb_session,
     ).username
