@@ -1,9 +1,9 @@
 # Krakari — Web UI, Household Ontology & Chat History Specification
 
-> **Purpose:** Build-ready handoff specification for the next implementation session.
+> **Status:** Historical V1 Design Specification (Milestones 1–3; see [current-architecture.md](./current-architecture.md) and [ROADMAP.md](./ROADMAP.md) for the live `v0.8.1` architecture).
 > **Repos:**
-> - Application & Migrations: `D:\Github\krakari` (`https://github.com/your-org/krakari`)
-> - Cluster Manifests: `D:\Github\k3s-homelab` (`https://github.com/your-org/k3s-homelab`)
+> - Application & Migrations: `https://github.com/krakenators/krakari`
+> - Cluster Manifests: private `k3s-homelab` repo
 
 ---
 
@@ -19,7 +19,7 @@ Do **not** re-provision these unless explicitly requested—they are already liv
 | **Object Storage (NAS Garage S3)** | `http://192.0.2.20:3900` (bucket `family-docs`) | Isolated via `S3_PREFIX=prod` (`prod/uploads/...`) and `S3_PREFIX=dev` (`dev/uploads/...`). |
 | **Secrets Pipeline** | OpenBao (`openbao.example.com`) → ESO (`openbao-backend`) | Syncs `garage-backup-creds`, `garage-app-creds`, `ghcr-pull-secret`, `llm-creds`. Zero plaintext secrets in Git. |
 | **Prod / Dev Ingresses** | `http://brain.example.com` (prod) / `http://brain-staging.example.com` (dev) | Traefik Ingress on `192.0.2.10`. CloudBeaver DB UI at `http://db.example.com`. |
-| **CI/CD** | `.github/workflows/docker.yml` | Runs `pytest` and builds/pushes private `ghcr.io/your-org/krakari:latest`. |
+| **CI/CD** | `.github/workflows/docker.yml` | Runs `pytest` and builds/pushes `ghcr.io/krakenators/krakari:dev`. |
 | **Regression Benchmark** | `scripts/benchmark_100.py --eval-only` | Currently scores **8/8 (100%)** against `brain-staging.example.com`. Must stay **8/8** after backend changes. |
 
 ---
@@ -27,7 +27,7 @@ Do **not** re-provision these unless explicitly requested—they are already liv
 ## 2. Product Goals & User Experience
 
 ### 2.1 Primary Users & Devices
-* **Household:** **Alex** (`Alex Demo`, `your-org`), **Sam** (`Nushi`, `Nushii`, `Aunty Sam`), plus pets **Buddy** (`Buddy Sugar`, `Buddy Demo`, `Mapley`) and **Veer** (`Vedu`, `Veedu`).
+* **Household:** **Alex** (`Alex Demo`, `alex-demo`), **Sam** (`Sammy`, `Sammi`, `Aunt Sam`), plus pets **Buddy** (`Buddy Paws`, `Buddy Demo`, `Buds`) and **Milo** (`MiloBear`, `Miloo`).
 * **Primary form factor:** **Mobile-first PWA** (installable via *"Add to Home Screen"* on iOS/Android) that also feels clean and spacious on desktop browsers.
 * **Tone & Aesthetic:** Warm, calm, consumer-grade personal notebook/assistant (closer to Gemini / Apple Notes / Notion than an admin panel). Light & dark mode support.
 * **Environment Safety:** When `APP_ENV=dev` (`brain-staging.example.com`), render a persistent, unmistakable **`DEV ENVIRONMENT`** ribbon at the top so real family data is never accidentally entered into dev.
@@ -67,7 +67,7 @@ When opening the app (or starting a **New Chat**), the screen has two focused zo
      * Selected pills appear as removable chips right above the text input and are passed alongside the request (`tuning` JSON payload) to steer LLM behavior!
      * **V1 Built-In `+` Actions:**
        1. **Attach File** — Upload `.pdf`, `.txt`, `.eml` *(camera / photo `image/*` hook ready for Phase 2 Vision OCR)*.
-       2. **Focus Entity** — Scope search or capture to specific household entities (`Alex`, `Sam`, `Buddy`, `Veer`, `2022 Subaru Outback`, etc. loaded dynamically from `/api/entities`).
+       2. **Focus Entity** — Scope search or capture to specific household entities (`Alex`, `Sam`, `Buddy`, `Milo`, `2022 Subaru Outback`, etc. loaded dynamically from `/api/entities`).
        3. **Focus Category** — Bias search/capture toward `Medical`, `Pet / Vet`, `Home`, `Car`, `Finance`, or `Travel`.
        4. **Response Style / Steering** — e.g., *Concise Summary*, *Timeline View*, *Exact Quotes & Costs Only*, or *Deep Search (more tool rounds)*.
        5. **Set Date** *(in `Save Note` mode)* — Explicit date picker override for back-dated notes/receipts.
@@ -79,7 +79,7 @@ When opening the app (or starting a **New Chat**), the screen has two focused zo
 * Threads auto-generate a short title from the first question, support **rename**, **delete**, and **multi-turn follow-up context** (sending recent thread messages + persisted `tuning_context` pills to `/ask`).
 
 ### 3.4 Secondary Tabs (Clean, Lightweight V1 Views)
-* **Timeline (`Events`):** Reverse-chronological event cards filterable by **Entity** chips (`All`, `Alex`, `Sam`, `Buddy`, `Veer`, `Subaru`, ...) and **Category**; inline **Edit** (`PATCH /api/events/{id}`) and **Delete** (`DELETE /api/events/{id}`); tapping an event opens its source document drawer.
+* **Timeline (`Events`):** Reverse-chronological event cards filterable by **Entity** chips (`All`, `Alex`, `Sam`, `Buddy`, `Milo`, `Subaru`, ...) and **Category**; inline **Edit** (`PATCH /api/events/{id}`) and **Delete** (`DELETE /api/events/{id}`); tapping an event opens its source document drawer.
 * **Library (`Documents`):** Searchable/filterable archive of notes & uploaded files (backed by `/api/documents` + `/api/search`), full raw text view, **Download Original File**, and **Edit / Delete** (cascades chunks/events + deletes object from Garage S3).
 * **Directory (`Household Ontology`):** Grouped cards for **People**, **Pets**, **Vehicles**, **Home & Assets**, **Providers**, and **Policies/Places**. Lets Alex & Sam view/add/edit `canonical_name`, `aliases`, `description`, `attributes` (key/value standing facts like birthdays, microchips, VIN, furnace filter size, vet phone), and toggle `is_core`.
 
@@ -181,7 +181,7 @@ Keep all existing endpoints working (or mount cleanly under `/api/*` with root a
     1. `node:22-slim`: `npm ci && npm run build` inside `frontend/` → outputs `frontend/build/`.
     2. `python:3.12-slim`: installs Python deps, copies `app/`, `alembic/`, `migrations/`, and copies `frontend/build/` → `/app/static/`.
   * FastAPI mounts API routes under `/api/*` (preserving existing `/health`, `/ask`, `/ingest/*`, `/search`, `/people`, `/documents`, `/events` routes for CLI/benchmark compatibility) and serves `/app/static/index.html` as SPA fallback for browser routes (`/`, `/timeline`, `/library`, `/directory`, `/chat/*`).
-* **CI/CD Update (`.github/workflows/docker.yml`):** Add a frontend check job (`npm ci && npm run check && npm run build`) alongside `pytest` before building/pushing `ghcr.io/your-org/krakari:latest`.
+* **CI/CD Update (`.github/workflows/docker.yml`):** Add a frontend check job (`npm ci && npm run check && npm run build`) alongside `pytest` before building/pushing `ghcr.io/krakenators/krakari:dev`.
 * **k3s Env Var Addition (`k3s-homelab`):** Add `APP_ENV: "prod"` in `apps/family-rag/api.yaml` and `APP_ENV: "dev"` in `apps/family-rag/dev-env.yaml`.
 
 ### 6.2 Proposed `frontend/` Directory Layout

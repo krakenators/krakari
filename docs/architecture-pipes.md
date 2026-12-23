@@ -1,9 +1,9 @@
 # Krakari — Extensible Data Pipes, MCP & Per-User Scoping Architecture
 
-> **Status:** Design / North-Star Specification (post-V1 Milestones 1–3)
+> **Status:** Historical Design Specification (post-V1 Milestones 1–3; see [current-architecture.md](./current-architecture.md) and [ROADMAP.md](./ROADMAP.md) for the live `v0.8.1` architecture)
 > **Repos:**
-> - Application & Migrations: `D:\Github\krakari` (`https://github.com/your-org/krakari`)
-> - Cluster Manifests (GitOps): `D:\Github\k3s-homelab` (`https://github.com/your-org/k3s-homelab`)
+> - Application & Migrations: `https://github.com/krakenators/krakari`
+> - Cluster Manifests (GitOps): private `k3s-homelab` repo
 >
 > **Companion Spec:** See [`webui-spec.md`](webui-spec.md) for V1 infrastructure, ontology, and UI foundations.
 

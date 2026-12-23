@@ -25,9 +25,9 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 ---
 
 ## Release & Git Workflow
-- **Feature branches → Pull Requests → `main`:** All changes develop on feature branches (`feat/...`, `fix/...`, `chore/...`) gated by CI (`pytest`, `svelte-check`, `vite build`) on PRs.
-- **Dev continuous deploy (`:dev`):** Merges to `main` publish `ghcr.io/your-org/krakari:dev` for `brain-staging.example.com`.
-- **Immutable Prod Releases (`vX.Y.Z`):** Tagging `main` (e.g., `v0.4.0`) publishes immutable `ghcr.io/your-org/krakari:v0.4.0` + a GitHub Release; prod `k3s-homelab/apps/family-rag/api.yaml` pins explicitly to that tag.
+- **Feature branches → Pull Requests → `main`:** All changes develop on feature branches (`feat/...`, `fix/...`, `chore/...`) gated by CI (`pytest`, `svelte-check`, `vite build`, Gitleaks, Semgrep, CodeQL, OSV-Scanner) on PRs.
+- **Dev continuous deploy (`:dev`):** Merges to `main` publish `ghcr.io/krakenators/krakari:dev`.
+- **Immutable Prod Releases (`vX.Y.Z`):** Tagging `main` (e.g., `v0.8.1`) publishes immutable multi-arch `ghcr.io/krakenators/krakari:v0.8.1` + Trivy SBOM + a GitHub Release; prod `k3s-homelab/apps/family-rag/api.yaml` pins explicitly to that tag.
 
 ---
 
@@ -77,10 +77,11 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 - [x] **First Connector — Google (Calendar + Gmail) & Chat/Briefing Bridge:**
   - Register a single platform Google OAuth App (Client ID/Secret configured once, not per user)
   - Inject the signed-in user's fresh OAuth token at runtime into live **Today's Briefing** + **Daily Digest** Calendar events, read-only Calendar/Gmail chat tools, and confirmation-gated `create_calendar_event` / `create_gmail_draft` actions — zero Gmail App Passwords
-- [ ] **Automated Cloudflare Connectivity, Terraform Bootstrap & Connector Polish (Phase 2E Part 2):**
-  - **Terraform Bootstrap (`k3s-homelab/terraform/` — Cloudflare v5 + OpenBao + Random):** Idempotently auto-generates internal root keys in OpenBao (`APP_ENCRYPTION_KEY`, `PII_VAULT_KEY`, `PII_HMAC_KEY`, Authelia secrets), seeds the ~4 external keys (`CLOUDFLARE_API_TOKEN`, `LLM_API_KEY`, `GOOGLE_CLIENT_ID`/`SECRET`, Garage S3 keys) from a single gitignored `terraform.tfvars`, and provisions a **Cloudflare Tunnel** (`cloudflared` pulling `TUNNEL_TOKEN` via ESO) + DNS (`brain.<domain>` / `brain-dev.<domain>`) + **Cloudflare Access** policies (narrow **Bypass ONLY on `/api/connectors/oauth/callback`**)
-  - **Zero-Double-Login Auth (`Cf-Access-Jwt-Assertion`):** Verify Cloudflare Access's signed JWT header in `app/auth.py` (mapping verified emails → household members) alongside `builtin` and `proxy` (Authelia) modes so external traffic signs in once while preserving self-hoster auth portability
-  - **Connector Sync Metadata & 3-State Setup Wizard (Migration `012`):** Extend `user_connectors` with `config` JSONB (label/sender filters, polling cadence, target circle) and `sync_cursor` JSONB (`history_id`, `sync_token`, `last_synced_at`, `last_error`), keeping all per-user OAuth tokens Fernet-encrypted in Postgres (zero OpenBao access from app pods); upgrade Settings → Connectors to a 3-state wizard (`Unconfigured` → `Scoped Policy` → `Active & Healthy`) with write-only secret handling and manual **"Sync Now"**
+- [x] **Automated Cloudflare Connectivity, Terraform Bootstrap & Hardened Zero-Double-Login Auth (Phase 2E Part 2 — live in `v0.8.1`):**
+  - **Terraform Bootstrap (`k3s-homelab/terraform/` — Cloudflare v5 + OpenBao + Random):** Idempotently generates internal root keys in OpenBao (`PII_VAULT_KEY`, `PII_HMAC_KEY`), provisions an HA **Cloudflare Tunnel** (`cloudflared` pulling `TUNNEL_TOKEN` via ESO, isolated by `NetworkPolicy` to API `:8000` only), proxied DNS, **Cloudflare Access** policies (7-day `168h` sessions + narrow **Bypass ONLY on `/api/connectors/google/callback`**), **TLS 1.3 `Full (Strict)` + Always Use HTTPS**, and an edge **Cache Bypass** ruleset (`cache = false`)
+  - **Strict Single-Mode Auth (`AUTH_MODE=cloudflare`):** Cryptographically verifies Cloudflare Access's RS256 `Cf-Access-Jwt-Assertion` JWT via team JWKS (validating signature, `iss`, `aud`, `exp`/`nbf`, and `CF_ACCESS_EMAIL_MAP` allowlist) with strict single-auth-mode enforcement (zero cross-mode fallback to `Remote-User`) alongside `builtin` and `proxy` modes for self-hoster portability
+- [ ] **Connector Sync Metadata & 3-State Setup Wizard (Migration `012`):**
+  - Extend `user_connectors` with `config` JSONB (label/sender filters, polling cadence, target circle) and `sync_cursor` JSONB (`history_id`, `sync_token`, `last_synced_at`, `last_error`), keeping all per-user OAuth tokens Fernet-encrypted in Postgres (zero OpenBao access from app pods); upgrade Settings → Connectors to a 3-state wizard (`Unconfigured` → `Scoped Policy` → `Active & Healthy`) with write-only secret handling and manual **"Sync Now"**
 - [ ] **Future Connectors on the Same Pattern:** Microsoft 365 / Outlook, Apple iCloud (CalDAV), Notion, Todoist, Home Assistant
 
 ### Phase 3 — Pluggable Ingest Pipes (`gmail-sync` + Google Calendar) & Event Fan-Out
@@ -217,16 +218,9 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 ## Backlog & Quality-of-Life Polish
 
 ### Mobile, Auth & Infrastructure
-- [ ] **Real-Domain Split-Horizon Alias & Trusted TLS (`*.home.example.com`):**
-  - Add `brain.home.example.com` and `brain-dev.home.example.com` (resolving privately to `192.0.2.10` via local/Tailscale split-DNS, keeping `*.example.com` intact) to satisfy Google/Microsoft/Notion public-TLD OAuth redirect URI requirements
-  - Add a `cert-manager` **Let's Encrypt DNS-01** ClusterIssuer via AWS Route 53 for globally trusted HTTPS certificates (zero custom CA installs on phones/laptops, seamless iOS PWA, Web Push & Passkeys) + Authelia multi-domain cookie config
-- [ ] **Configurable Zero-Friction Remote Access (Deployment & Product Onboarding):**
-  - Expose remote access as a first-class deployment/Helm/Compose configuration profile (`lan_only` | `tailscale` | `cloudflare_tunnel` | `custom_domain`) with guided setup docs so users never have to manually toggle a VPN:
-  - **Homelab Default (100% private, zero public surface):** **Tailscale VPN On Demand** on phones (auto-connects silently when off home Wi-Fi or resolving `*.home.example.com`), optionally paired with the Tailscale K8s Operator / `tsnet` sidecar
-  - **Zero-VPN-Client Option (friends, work laptops, packaged self-host):** **Cloudflare Tunnel (`cloudflared`) + Cloudflare Access (Zero Trust edge auth)** in front of Authelia / built-in auth — outbound-only tunnel, zero open router ports, edge WAF/MFA before traffic hits the cluster
-- [ ] Add `cert-manager.io/usages: "digital signature,key encipherment,server auth"` to Ingress certs for strict iOS/macOS Safari trust
-- [ ] Enroll FaceID / TouchID Passkeys in Authelia (`https://auth.example.com`) for Alex & Sam
-- [ ] *(Optional)* Install `kraken-home-ca.crt` on phones/tablets for seamless Tailscale mobile access
+- [x] **Real-Domain Public HTTPS & Zero-VPN Remote Access (`v0.8.1`):** Provisioned real-domain Cloudflare Tunnel (`cloudflared` 2/2 HA) + Cloudflare Access (Google/OTP SSO, 7d session, TLS 1.3 Full Strict, Cache Bypass) + narrow `/api/connectors/google/callback` Bypass for OAuth redirect URIs, while keeping Tailscale/LAN available for E2EE private cluster access
+- [ ] **Packaged Remote-Access Profiles (Helm / Compose Onboarding):** Expose remote access as a first-class Helm/Compose deployment profile (`lan_only` | `tailscale` | `cloudflare_tunnel` | `custom_domain`) with guided setup docs
+- [ ] Migrate Terraform state (`k3s-homelab/terraform/`) from local `terraform.tfstate` to an encrypted S3/Garage remote backend for effortless multi-machine re-deployment
 - [ ] *(Optional)* Enable TLS on NAS Garage S3 (`192.0.2.20:3900`) for encrypted LAN object-store traffic
 
 ### Ingestion & OCR Improvements
@@ -242,6 +236,10 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 ---
 
 ## Recently Completed
+- [x] **Cloudflare Tunnel + Access, Terraform Bootstrap & Strict Single-Mode Auth (`v0.8.1`, Prod & Dev):**
+  - Native RS256 `Cf-Access-Jwt-Assertion` JWT verification (`app/services/cloudflare_access.py`) with strict single `AUTH_MODE` enforcement (`builtin` | `cloudflare` | `proxy` | `dev_insecure` — zero cross-mode fallback), Terraform v5 provisioning of HA `cloudflared` + TLS 1.3 `Full (Strict)` + edge Cache Bypass + 7-day Access sessions + narrow Google OAuth callback bypass + OpenBao `PII_VAULT_KEY`/`PII_HMAC_KEY` bootstrap, and zero-trust `NetworkPolicy` micro-segmentation (`cloudflared` → API `:8000` only).
+- [x] **Open-Source Public Launch (`Krakari v0.8.0`), Kitchen Deals, Vault Dossiers & OOM-Safe Smart Capture (`v0.8.0`, Prod & Dev):**
+  - Public rebrand to **Krakari** (`krakenators/krakari`) with full secret/PII scrub, GitHub Code Scanning & Semgrep triage, Phase 4B auto-expiring Kitchen Deals + web-grounded meal planning + auto-linked grocery deal badges, Phase 4C `object_links` knowledge graph + unified `/vault` Context Dossiers + split **Tasks** & **Lists** top-level nav, serialized OOM-safe page-by-page circular/PDF extraction, AST SQL schema-integrity test suite, and 24GB K3s node resource tuning.
 - [x] **Multi-File Capture, Parallel Workers & Embedding Speedup (`v0.6.2`, Prod & Dev):**
   - Multi-file upload (up to 10 photos/PDFs/files per capture bundle with drag-and-drop & live stage progress), parallel worker concurrency (`WORKER_CONCURRENCY=4`), and ~15–20x faster local Ollama embeddings (`8 vCPUs`, `OLLAMA_NUM_PARALLEL=1`, `CHUNK_MAX_CHARS=2400`, single-item batching).
 - [x] **Security Hardening S1–S4, Observability & Prod PWA (`v0.6.0`–`v0.6.1`, Prod & Dev):**

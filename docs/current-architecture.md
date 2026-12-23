@@ -1,7 +1,7 @@
-# Krakari & Homelab — Current Live Architecture
+# Krakari — Current Live Architecture (`v0.8.1`)
 
-> **Snapshot Date:** December 11, 2026
-> **Cluster:** `k3s-01` (`192.0.2.10`) · **100% Private LAN / Tailscale VPN** (zero public ports) · **Strict GitOps** (`your-org/k3s-homelab` + `your-org/krakari`)
+> **Snapshot Date:** December 22, 2026
+> **Deployment Profile:** Single-node K3s (`24 GB` RAM allocated) · **Zero Open Router Ports** (Cloudflare Tunnel + Access for external Zero-VPN web access; LAN/Tailscale for internal cluster/admin services) · **Strict GitOps** (`krakenators/krakari` + private `k3s-homelab` + Terraform v5)
 
 ---
 
@@ -9,139 +9,130 @@
 
 ```mermaid
 flowchart TB
-    subgraph Clients["Clients (LAN or Tailscale VPN Only)"]
-        Browser["Desktop / Mobile Browser (Trusts Kraken Home Root CA)"]
-        TV["Smart TVs / Streaming Boxes (HTTP Jellyfin)"]
+    subgraph ExternalClients["External Clients (Phone / Laptop Browser — Zero VPN Required)"]
+        WebUser["Household Member Browser (PWA)"]
+        GoogleOAuth["Google OAuth Callback (/api/connectors/google/callback)"]
     end
 
-    subgraph Edge["Single Cluster Entry Point (192.0.2.10:80 / 443)"]
-        Traefik["Traefik v3 Ingress + Wildcard TLS (*.example.com)"]
-        Redirect["Middleware: redirect-https (301)"]
-        FwdAuth["Middleware: authelia ForwardAuth (Remote-User)"]
+    subgraph CloudflareEdge["Cloudflare Edge (TLS 1.3 Full Strict + Cache Bypass)"]
+        CFAccess["Cloudflare Access (Google / Email OTP, 7d Session, RS256 JWT)"]
+        CFBypass["Narrow Bypass App (/api/connectors/google/callback ONLY)"]
+        CFTunnel["Cloudflare Tunnel Edge"]
     end
 
-    subgraph Identity["Identity, PKI & Secrets"]
-        Authelia["Authelia v4.39 (auth.example.com)"]
-        CertMgr["cert-manager (ClusterIssuer: kraken-home-ca)"]
-        OpenBao["OpenBao Vault (openbao.example.com)"]
-        ESO["External Secrets Operator (openbao-backend)"]
+    subgraph ClusterBoundary["K3s Cluster — Zero-Trust NetworkPolicies + Kyverno + Falco"]
+        subgraph CFNS["Namespace: cloudflared (Restricted PSS)"]
+            Cloudflared["cloudflared (2/2 HA Replicas, Outbound-Only Tunnel)"]
+        end
+
+        subgraph SecretsPlane["Secrets & IaC Plane (Zero App Pod Access to OpenBao)"]
+            Terraform["Terraform v5 (Cloudflare + OpenBao + Random Bootstrap)"]
+            OpenBao["OpenBao KV v2 (infra/cloudflared, cloudflare-access, pii, llm, s3)"]
+            ESO["External Secrets Operator (ClusterSecretStore)"]
+        end
+
+        subgraph AppNS["Namespace: family-rag (Default-Deny NetworkPolicy)"]
+            API["krakari-api (FastAPI + SvelteKit 5 PWA, Strict AUTH_MODE=cloudflare)"]
+            Worker["krakari-worker (SKIP LOCKED Async Queue + Serialized PDF/OCR + Digests)"]
+            DevStack["Dev Environment (dev-api + dev-worker -> family_brain_dev DB)"]
+            CNPG["CNPG Postgres 18 + pgvector + pg_trgm (4Gi RAM, shared_buffers 1GB)"]
+            Ollama["ollama-embed (nomic-embed-text 768-d, 2Gi RAM)"]
+        end
+
+        subgraph Observability["Namespace: monitoring"]
+            Prom["Prometheus + Alertmanager + Grafana (16-panel dashboard)"]
+            Ntfy["ntfy Push Server"]
+        end
     end
 
-    subgraph FamilyRag["Namespace: family-rag (ClusterIP Only)"]
-        API["krakari-api (FastAPI + SvelteKit SPA, Strict Remote-User)"]
-        Worker["krakari-worker (SKIP LOCKED Async Queue Consumer)"]
-        DevStack["Dev Mirror (brain-dev API + Worker, Local Auth Mode)"]
-        Paperless["Paperless-ngx + Redis (Parked at replicas: 0)"]
-        CloudBeaver["CloudBeaver DB UI (db.example.com, Admins Only)"]
+    subgraph ExternalServices["External & NAS Services (Outbound-Only Egress)"]
+        Garage["NAS Garage S3 (Immutable Object Storage + CNPG Backups)"]
+        CloudLLM["BYO Cloud LLM Router (Gemini / Anthropic / OpenAI / Ollama)"]
+        JWKS["Cloudflare Access JWKS (/cdn-cgi/access/certs)"]
     end
 
-    subgraph DataAI["Data, Storage & AI Engines"]
-        CNPG["CNPG Postgres 18 + pgvector (family_brain, dev, paperless, authelia)"]
-        Ollama["ollama-embed (nomic-embed-text, 768-d local CPU)"]
-        Garage["NAS Garage S3 (192.0.2.20:3900 / family-docs)"]
-        CloudLLM["Cloud LLM API (Gemini 3.5 Flash via OpenBao)"]
-    end
+    WebUser -->|HTTPS TLS 1.3| CFAccess
+    GoogleOAuth -->|HTTPS TLS 1.3| CFBypass
+    CFAccess -->|Signed Cf-Access-Jwt-Assertion| CFTunnel
+    CFBypass --> CFTunnel
+    CFTunnel <==>|Outbound QUIC/TLS Tunnel| Cloudflared
 
-    subgraph OtherApps["Other Homelab Services"]
-        Media["Namespace: media (requests, sonarr, radarr, prowlarr, qBit+VPN — ClusterIP)"]
-        External["External LAN Routes (Proxmox HTTPS :8006, Jellyfin :8096)"]
-    end
+    Cloudflared -->|TCP 8000 ONLY via NetworkPolicy| API
+    Cloudflared -->|TCP 8000 ONLY via NetworkPolicy| DevStack
 
-    subgraph FuturePipes["Next Up: Plug-In Pipes (Phase 2B & Phase 3)"]
-        MCP["Phase 2B: Per-User MCP Servers (Google Calendar / Gmail)"]
-        SyncJobs["Phase 3: Stateless Sync CronJobs (gmail-sync -> /api/ingest)"]
-    end
+    Terraform -->|Seeds Tunnel, Access AUD, PII Keys| OpenBao
+    OpenBao -->|KV v2 Sync| ESO
+    ESO -.->|K8s Secrets| CFNS
+    ESO -.->|K8s Secrets| AppNS
 
-    Browser -->|HTTPS 443| Traefik
-    TV -->|HTTP 80| Traefik
-
-    Traefik --> Redirect
-    Redirect --> FwdAuth
-    FwdAuth <-->|Verify Session + Group| Authelia
-    CertMgr -.->|Auto-Issues 10 TLS Certs| Traefik
-    OpenBao -->|KV v2 Secrets| ESO
-    ESO -.->|Syncs K8s Secrets| FamilyRag
-    ESO -.->|Syncs K8s Secrets| Authelia
-
-    FwdAuth -->|group:household + Remote-User| API
-    FwdAuth -->|group:household + Remote-User| Paperless
-    FwdAuth -->|group:admins| CloudBeaver
-    FwdAuth -->|group:admins| Traefik
-
-    Traefik -->|HTTPS| DevStack
-    Traefik -->|HTTPS| OpenBao
-    Traefik -->|HTTPS| Media
-    Traefik -->|HTTPS / HTTP| External
-
-    API <-->|Reads, Chat, Enqueue Jobs| CNPG
+    API <-->|Reads, Chat, Tasks, Lists, Vault, Enqueue| CNPG
     API -->|Stream Raw Upload| Garage
-    API <-->|Tool Calling + RAG Answer| CloudLLM
-    API <-->|Query Vectors| Ollama
+    API <-->|Tool Calling + RAG + Web Search| CloudLLM
+    API <-->|Query Embeddings| Ollama
+    API -->|RS256 Public Key Fetch| JWKS
 
-    Worker <-->|Poll ingest_jobs + Progress| CNPG
+    Worker <-->|Poll ingest_jobs + smart_capture| CNPG
     Worker <-->|Download Blob| Garage
-    Worker <-->|OCR + Metadata + Entities| CloudLLM
-    Worker <-->|Batch Chunk Embeddings| Ollama
+    Worker <-->|Serialized OCR + Deal/Entity Extraction| CloudLLM
+    Worker <-->|Chunk Embeddings| Ollama
+    Worker -->|Push Alerts & Daily Digests| Ntfy
 
-    Paperless -->|Internal ClusterIP Webhook + Secret| API
-    Paperless <--> CNPG
-    Authelia <--> CNPG
-    CloudBeaver <--> CNPG
-
-    API -.->|Phase 2B Scoped Tool Calls| MCP
-    SyncJobs -.->|Phase 3 External ID Dedup| API
+    Prom -->|Scrape /metrics| API
+    Prom -->|Scrape /metrics| Worker
 ```
 
 ---
 
-## 2. Auth, Privacy & Async Ingest Flow (Separation of Concerns)
+## 2. Authentication, Privacy & Unified Smart Capture Flow
 
 ```mermaid
 sequenceDiagram
-    actor User as Alex / Sam
-    participant Traefik as Traefik (HTTPS)
-    participant Authelia as Authelia SSO
-    participant API as krakari-api
+    actor User as Household Member
+    participant CF as Cloudflare Access (Edge)
+    participant Tunnel as cloudflared (2/2 Pods)
+    participant API as krakari-api (AUTH_MODE=cloudflare)
     participant S3 as Garage S3
-    participant DB as Postgres (CNPG)
+    participant DB as CNPG Postgres 18
     participant Worker as krakari-worker
-    participant AI as LLM + Ollama
+    participant AI as BYO LLMRouter + Ollama
 
-    User->>Traefik: HTTPS Request to brain.example.com
-    Traefik->>Authelia: ForwardAuth (/api/authz/forward-auth)
-    alt Not Signed In
-        Authelia-->>User: 302 Redirect to https://auth.example.com
+    User->>CF: HTTPS Request (TLS 1.3, Cache Bypass)
+    alt No Valid 7-Day CF_Authorization Session
+        CF-->>User: Authenticate via Google / Email OTP
     else Valid Session
-        Authelia-->>Traefik: 200 OK (Remote-User: alex, Remote-Groups: admins,household)
-        Traefik->>API: Forward Request + Trusted Remote-User Header
+        CF->>Tunnel: Forward Request + Signed Cf-Access-Jwt-Assertion (RS256)
+        Tunnel->>API: Internal ClusterIP TCP 8000 (NetworkPolicy Allowlisted)
     end
 
-    Note over API: Strict Proxy Auth rejects spoofed X-Family-User (401)
-    Note over API: SQL Visibility Filter: household OR owner_user = current_user
+    Note over API: Verify RS256 signature via JWKS, iss, aud, exp/nbf, email allowlist
+    Note over API: Rejects Remote-User/X-Family-User (strict single AUTH_MODE)
+    Note over API: Enforces AccessScope: household OR owner OR user_circles
 
-    User->>API: Upload PDF / Photo (Household or Private)
-    API->>S3: Stream Raw File to family-docs/prod/...
-    API->>DB: Insert Document (queued) + Enqueue ingest_jobs row
-    API-->>User: Instant Response (~0.3s) + Live Activity Pill
+    User->>API: Smart Capture (Note, Receipt, Multi-Page PDF, or Grocery Circular)
+    API->>S3: Stream Raw File to family-docs/<env>/...
+    API->>DB: Insert Document + Enqueue smart_capture job
+    API-->>User: Instant Response (~0.3s) + Live Top-Bar Activity Pill
 
-    loop Background Polling (SKIP LOCKED)
-        Worker->>DB: Claim Next Priority Job (UI=1, Webhook=10, Sync=20)
+    loop Background Polling (SKIP LOCKED, Serialized PDF Semaphore)
+        Worker->>DB: Claim Next Priority Job
         Worker->>S3: Download Temp File
-        Worker->>AI: Vision OCR / Extract / Chunk / Embed
-        Worker->>DB: Update progress_stage + Save Chunks, Events, Derived Entities
+        Worker->>AI: Page-by-Page OCR / Deal or Entity Extraction / Guardrails Scan
+        Worker->>AI: Chunk Embeddings (Ollama nomic-embed-text)
+        Worker->>DB: Save Chunks, Events, Deals, Entities & object_links + Progress
         Note over Worker: Skips shared entity enrichment when visibility = private
     end
 ```
 
 ---
 
-## 3. Clean Separation of Concerns Across Layers
+## 3. Separation of Concerns Across Layers
 
-| Layer | Responsibility | Key Components | Current Status |
+| Layer | Responsibility | Key Components | Current Status (`v0.8.1`) |
 | :--- | :--- | :--- | :--- |
-| **Network & TLS Edge** | Single LAN entry point (`:80/:443`), automatic HTTP→HTTPS (`301`), zero raw `LoadBalancer` app ports, offline Private PKI (`kraken-home-ca`) | Traefik v3, `cert-manager`, `kraken-wildcard-tls`, 10 active TLS certs | **Live (14/14 green)** |
-| **Identity & Access** | Centralized SSO + Passkey/TOTP readiness, RBAC (`admins` vs `household`), zero plaintext secrets in Git | Authelia v4.39, OpenBao, External Secrets Operator | **Live (`brain`, `paperless`, `db`, `traefik`)** |
-| **API & Interactive UX** | Fast HTTP/SSE chat, conversational capture, strict `Remote-User` identity, visibility enforcement (`household` vs `private`), global activity pill | `krakari-api` (FastAPI + SvelteKit SPA) | **Live (Prod & Dev)** |
-| **Durable Async Ingestion** | Decoupled heavy work (OCR, PDF parsing, batch embeddings, retries, stale-lock recovery, external ID deduplication) | `krakari-worker` (`SKIP LOCKED` on `ingest_jobs`), `Paperless-ngx` *(parked at `replicas: 0`)* | **Live (Prod & Dev)** |
-| **Memory & Storage** | Hybrid RAG (vector + FTS + timeline events + Household Ontology `entities`), durable object storage | CNPG Postgres 18 + `pgvector`, `ollama-embed`, NAS Garage S3 | **Live (8/8 benchmark)** |
-| **Extensible Pipes *(Next)*** | Pull-based live personal tools (Calendar, Gmail) & push-based automated sync pipes | Phase 2B `MCPClientManager` + Phase 3 `gmail-sync` CronJob | **Ready to build** |
+| **External Edge & Remote Access** | Zero-open-port HTTPS ingress, edge SSO (Google / Email OTP, 7d session), TLS 1.3 `Full (Strict)`, edge Cache Bypass, narrow OAuth callback bypass | Cloudflare Tunnel (`cloudflared:2026.12.2`, 2/2 HA), Cloudflare Access, Terraform v5 | **Live (Prod & Dev)** |
+| **Secrets & IaC Bootstrap** | Declarative provisioning of Tunnel, DNS, Access policies, TLS/Cache rules, and generated internal keys (`PII_VAULT_KEY`, `PII_HMAC_KEY`, `TUNNEL_TOKEN`); **zero OpenBao credentials inside app pods** | `k3s-homelab/terraform/` → OpenBao KV v2 → External Secrets Operator (ESO) | **Live** |
+| **Cluster Zero-Trust & Runtime SecOps** | Default-deny namespace micro-segmentation (`cloudflared` → API `:8000` only; zero lateral access to Postgres/OpenBao/LAN), admission enforcement, eBPF threat detection, metrics | 12+ `NetworkPolicy` manifests, Kyverno Restricted PSS, Falco + Falcosidekick, Prometheus + Grafana | **Live (S1–S4 Complete)** |
+| **API, Auth & Mobile-First PWA** | Strict single-mode auth (`builtin` / `cloudflare` / `proxy` / `dev_insecure`), Today Briefing, Chat, Tasks & Lists, Kitchen Deals/Recipes/Pantry, Vault & Context Dossiers, `object_links`, BYO AI Router, 1-Click Connectors | `krakari-api` (FastAPI + SvelteKit 5 PWA, `ghcr.io/krakenators/krakari`) | **Live (`v0.8.1` Prod & `:dev`)** |
+| **Durable Async Ingestion** | Decoupled heavy extraction (serialized OOM-safe circular/PDF OCR, batch embeddings, auto-deal matching, retries, stale-lock recovery, notification & digest scheduler) | `krakari-worker` (`SKIP LOCKED` on `ingest_jobs`, `2Gi` / `2 CPU`), Native PWA Push (auto-bootstrapped VAPID) + ntfy | **Live (`v0.8.1` Prod & `:dev`)** |
+| **Memory, Storage & Backups** | Hybrid RAG (768-d `pgvector` + FTS + timeline events + Household Ontology `entities` + `object_links`), immutable document blobs, encrypted OAuth tokens, automated DB backups | CNPG Postgres 18 (`4Gi`, `shared_buffers: 1GB`), `ollama-embed` (`2Gi`), NAS Garage S3 | **Live** |
+| **Next Up (Phase 3 & 5B)** | Automated `gmail-sync` History ID pipe, Postgres `domain_events` outbox, and Phase 5B Privacy Shield (local-first RapidOCR + `pii_vault` reversible PII tokenization) | `user_connectors` Migration `012`, `pii_vault` DB, `LLMRouter` privacy policies | **Queued on Roadmap** |
