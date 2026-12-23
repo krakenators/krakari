@@ -1,7 +1,8 @@
 # Krakari — Security Hardening, AI Red-Teaming & Observability Roadmap
 
 > **Role Perspective:** Principal Application Security Architect & Platform Engineering Lead  
-> **Scope:** Both repositories — [`krakari`](https://github.com/your-org/krakari) (application, frontend, Docker, CI) and [`k3s-homelab`](https://github.com/your-org/k3s-homelab) (K3s GitOps manifests, CNPG, OpenBao, Authelia, Traefik, observability).  
+> **Scope:** Both repositories — [`krakari`](https://github.com/krakenators/krakari) (application, frontend, Docker, CI) and `k3s-homelab` (K3s GitOps manifests, CNPG, OpenBao, Cloudflare Tunnel/Access, Traefik, observability).  
+> **Status:** Phases S1–S4 shipped (`v0.6.0`–`v0.8.1`). See [security-runbook.md](./security-runbook.md) for operational SecOps procedures.
 > **Companion Docs:** [ROADMAP.md](./ROADMAP.md) · [architecture-review-v0.5.md](./architecture-review-v0.5.md) · [current-architecture.md](./current-architecture.md) · [self-hosting.md](./self-hosting.md)
 
 ---

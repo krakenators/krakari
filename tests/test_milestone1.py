@@ -63,12 +63,12 @@ def test_entity_embedding_text_and_person_compat() -> None:
     text = build_entity_embedding_text(
         canonical_name="Buddy",
         entity_type="pet",
-        aliases=["Buddy Sugar", "Mapley"],
+        aliases=["Buddy Paws", "Buds"],
         description="Labrador Retriever",
         attributes={"microchip": "985112004519823", "vet": "Paws & Claws"},
     )
     assert "Buddy (pet)" in text
-    assert "Buddy Sugar" in text
+    assert "Buddy Paws" in text
     assert "985112004519823" in text
 
     now = datetime.now(timezone.utc)
@@ -76,7 +76,7 @@ def test_entity_embedding_text_and_person_compat() -> None:
         {
             "id": uuid4(),
             "canonical_name": "Alex",
-            "aliases": ["your-org"],
+            "aliases": ["alex-demo"],
             "description": "Self",
             "attributes": {"birth_date": "1990-04-19", "notes": "Primary", "relationship": "Self"},
             "created_at": now,
@@ -439,7 +439,7 @@ def test_search_relevance_dropoff_and_source_filtering() -> None:
 
     none_found = select_relevant_sources(
         collected,
-        "There is no record of Veer having his teeth cleaned.",
+        "There is no record of Milo having his teeth cleaned.",
     )
     assert none_found == []
 

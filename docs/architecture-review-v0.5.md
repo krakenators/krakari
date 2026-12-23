@@ -1,6 +1,7 @@
 # Krakari — Comprehensive Software & Packaging Architecture Review (`v0.5.0`)
 
 > **Date:** 2026-12-12  
+> **Status:** Historical Architecture Audit (Sprints A–C remediations shipped in `v0.5`–`v0.8`; see [current-architecture.md](./current-architecture.md) and [ROADMAP.md](./ROADMAP.md) for current state).  
 > **Audit Scope:** Full codebase inspection across `krakari` (~12.4k LOC Python backend, Alembic migrations `001`–`005`, Svelte 5 / SvelteKit SPA) and `k3s-homelab/apps/family-rag` across four specialist review lenses: **Backend & DB**, **Frontend & UX**, **Security & Tenancy**, and **Packaging & DevOps**.
 
 ---

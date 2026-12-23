@@ -1,6 +1,16 @@
-# Google Calendar & Gmail Live MCP Setup Guide
+# Google Calendar & Gmail Setup Guide
 
-This guide connects **Alex's** and **Sam's** Google Calendar & Gmail accounts to Krakari via isolated per-user MCP server pods (`google-mcp-alex` and `google-mcp-sam`) using [`taylorwilsdon/google_workspace_mcp`](https://github.com/taylorwilsdon/google_workspace_mcp) over Streamable HTTP.
+> [!TIP]
+> **Recommended Primary Path (Phase 2E — 1-Click Platform OAuth Connectors):**
+> You no longer need to run per-user MCP sidecar pods to connect Google Calendar & Gmail. Simply create **one** Google Cloud OAuth 2.0 Web Client with authorized redirect URI `https://<your-krakari-domain>/api/connectors/google/callback`, provide `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` once at the platform level (via OpenBao/ESO `connectors-creds` or `.env`), and let each household member click **Connect** in **Settings → Connected Accounts**. Per-user OAuth tokens are stored Fernet-encrypted in PostgreSQL (`user_connectors`) with automatic refresh.
+>
+> The guide below documents the **optional advanced per-user MCP sidecar architecture** if you prefer isolated Kubernetes MCP pods via `taylorwilsdon/google_workspace_mcp`.
+
+---
+
+## Optional Alternative: Per-User MCP Sidecar Pods
+
+This section connects **Alex's** and **Sam's** Google Calendar & Gmail accounts to Krakari via isolated per-user MCP server pods (`google-mcp-alex` and `google-mcp-sam`) using [`taylorwilsdon/google_workspace_mcp`](https://github.com/taylorwilsdon/google_workspace_mcp) over Streamable HTTP.
 
 ## Security & Isolation Architecture
 - **Pod-Level Credential Isolation:** `google-mcp-alex` mounts **only** `google-mcp-alex-creds` (from OpenBao `secret/family-rag/connectors/google-alex`). `google-mcp-sam` mounts **only** `google-mcp-sam-creds` (from OpenBao `secret/family-rag/connectors/google-sam`).

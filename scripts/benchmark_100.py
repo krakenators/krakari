@@ -98,7 +98,7 @@ def build_dataset() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         },
         {
             "title": "Sam Annual Wellness Visit",
-            "text": "Nushi went to her primary care doctor Dr. Evelyn Park on 2026-11-12 at Summit Health for her annual physical and thyroid panel. Everything came back normal.",
+            "text": "Sammy went to her primary care doctor Dr. Evelyn Park on 2026-11-12 at Summit Health for her annual physical and thyroid panel. Everything came back normal.",
         },
         {
             "title": "Sam Dental Checkup 2026",
@@ -106,7 +106,7 @@ def build_dataset() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         },
         {
             "title": "Sam Eye Exam",
-            "text": "Nushii had her annual eye exam at VisionWorks on 2025-11-08. Prescription stayed -2.25 left, -2.00 right. Ordered 6 months of daily contacts.",
+            "text": "Sammi had her annual eye exam at VisionWorks on 2025-11-08. Prescription stayed -2.25 left, -2.00 right. Ordered 6 months of daily contacts.",
         },
         {
             "title": "Alex Eye Exam 2024",
@@ -122,7 +122,7 @@ def build_dataset() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         },
         {
             "title": "Sam Flu Shot 2025",
-            "text": "Nushi got her seasonal flu shot at CVS Pharmacy on Main Street on 2025-10-18. Free with insurance.",
+            "text": "Sammy got her seasonal flu shot at CVS Pharmacy on Main Street on 2025-10-18. Free with insurance.",
         },
         {
             "title": "Alex Physical Therapy 2024",
@@ -136,58 +136,58 @@ def build_dataset() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
             "title": "Health Insurance Card Update",
             "text": "New 2026 BlueCross PPO member ID cards arrived on 2026-01-04. Deductible is $1,500 individual / $3,000 family. Group number BC-88412.",
         },
-        # --- Pets: Buddy & Veer (with aliases & recent vet distractor) ---
+        # --- Pets: Buddy & Milo (with aliases & recent vet distractor) ---
         {
             "title": "Buddy 2024 Vet Visit",
             "text": "Buddy went to Paws & Claws Vet Clinic on 2024-05-11 for her annual wellness exam and 1-year rabies booster. Weight was 46 lbs.",
         },
         {
-            "title": "Mapley Rabies Booster 2025",
-            "text": "Mapley got her 3-year rabies vaccination (valid through May 2028) and Bordetella booster at Paws & Claws Vet Clinic on 2025-05-19. Vet was Dr. Ortiz. Total cost was $148.",
+            "title": "Buds Rabies Booster 2025",
+            "text": "Buds got her 3-year rabies vaccination (valid through May 2028) and Bordetella booster at Paws & Claws Vet Clinic on 2025-05-19. Vet was Dr. Ortiz. Total cost was $148.",
         },
         {
             "title": "Buddy Limping Vet Check",
-            "text": "Took Buddy Sugar to Paws & Claws Vet Clinic on 2026-11-18 because she was limping slightly on her back left paw after chasing squirrels. Dr. Ortiz diagnosed a mild soft-tissue sprain and recommended 5 days of rest.",
+            "text": "Took Buddy Paws to Paws & Claws Vet Clinic on 2026-11-18 because she was limping slightly on her back left paw after chasing squirrels. Dr. Ortiz diagnosed a mild soft-tissue sprain and recommended 5 days of rest.",
         },
         {
-            "title": "Veer Annual Wellness 2026",
-            "text": "Vedu had his annual wellness checkup and heartworm test (negative) at Paws & Claws Vet Clinic on 2026-04-02 with Dr. Ortiz. Picked up a 6-month supply of Simparica Trio for $165.",
+            "title": "Milo Annual Wellness 2026",
+            "text": "MiloBear had his annual wellness checkup and heartworm test (negative) at Paws & Claws Vet Clinic on 2026-04-02 with Dr. Ortiz. Picked up a 6-month supply of Simparica Trio for $165.",
         },
         {
-            "title": "Veer Ear Infection 2025",
-            "text": "Veedu had a minor right ear yeast infection checked on 2025-08-14 at Paws & Claws Vet Clinic. Applied Posatex drops for 7 days and it cleared right up.",
+            "title": "Milo Ear Infection 2025",
+            "text": "Miloo had a minor right ear yeast infection checked on 2025-08-14 at Paws & Claws Vet Clinic. Applied Posatex drops for 7 days and it cleared right up.",
         },
         {
             "title": "Buddy Microchip Registration",
             "text": "Confirmed Buddy Demo microchip #985112004519823 is registered with HomeAgain under Alex and Sam's cell numbers on 2023-07-12.",
         },
         {
-            "title": "Veer Microchip Registration",
-            "text": "Updated Veer microchip #985112007891204 contact address in PetLink on 2024-02-09.",
+            "title": "Milo Microchip Registration",
+            "text": "Updated Milo microchip #985112007891204 contact address in PetLink on 2024-02-09.",
         },
         {
             "title": "Pet Food Switch",
-            "text": "Switched Buddy and Veer to Purina Pro Plan Sensitive Skin & Stomach Salmon on 2025-03-10. Autoship every 5 weeks from Chewy ($72/bag).",
+            "text": "Switched Buddy and Milo to Purina Pro Plan Sensitive Skin & Stomach Salmon on 2025-03-10. Autoship every 5 weeks from Chewy ($72/bag).",
         },
         {
             "title": "Buddy Grooming Oct 2026",
-            "text": "Buddy Sugar got a bath, nail trim, and de-shedding treatment at Bark & Bubbles Grooming on 2026-10-15. Cost $85 plus $15 tip.",
+            "text": "Buddy Paws got a bath, nail trim, and de-shedding treatment at Bark & Bubbles Grooming on 2026-10-15. Cost $85 plus $15 tip.",
         },
         {
-            "title": "Veer Grooming Sept 2026",
-            "text": "Vedu went to Bark & Bubbles Grooming on 2026-09-12 for bath and nail grind. Groomer said his coat looked super healthy.",
+            "title": "Milo Grooming Sept 2026",
+            "text": "MiloBear went to Bark & Bubbles Grooming on 2026-09-12 for bath and nail grind. Groomer said his coat looked super healthy.",
         },
         {
             "title": "Pet Boarding Thanksgiving 2025",
-            "text": "Boarded Buddy and Veer at Happy Tails Kennel from 2025-11-26 to 2025-11-30 while visiting family. Total bill was $420.",
+            "text": "Boarded Buddy and Milo at Happy Tails Kennel from 2025-11-26 to 2025-11-30 while visiting family. Total bill was $420.",
         },
         {
             "title": "Buddy Dental Cleaning 2025",
             "text": "Buddy had a routine veterinary dental cleaning under anesthesia at Paws & Claws Vet Clinic on 2025-06-24. No extractions needed, cost $510.",
         },
         {
-            "title": "Veer Allergy Chews",
-            "text": "Started giving Veer one Zesty Paws Aller-Immune chew daily on 2026-06-05 to help with itchy paws during summer.",
+            "title": "Milo Allergy Chews",
+            "text": "Started giving Milo one Zesty Paws Aller-Immune chew daily on 2026-06-05 to help with itchy paws during summer.",
         },
         # --- Car Maintenance (2026 aggregation test + 2023-2025 distractors) ---
         {
@@ -387,7 +387,7 @@ def build_dataset() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         },
         {
             "title": "Chicago Weekend 2026",
-            "text": "Weekend trip to Chicago with Nushi from 2026-06-12 to 2026-06-14. Ate dinner at Girl & the Goat and visited the Art Institute.",
+            "text": "Weekend trip to Chicago with Sammy from 2026-06-12 to 2026-06-14. Ate dinner at Girl & the Goat and visited the Art Institute.",
         },
         {
             "title": "India Family Visit Planning",
@@ -399,7 +399,7 @@ def build_dataset() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         },
         {
             "title": "Sam Birthday 2026",
-            "text": "Celebrated Nushi's birthday on 2026-08-11 with a backyard dinner and mango mousse cake from Sweet Crumb Bakery.",
+            "text": "Celebrated Sammy's birthday on 2026-08-11 with a backyard dinner and mango mousse cake from Sweet Crumb Bakery.",
         },
         {
             "title": "Alex Birthday 2026",
@@ -431,7 +431,7 @@ def build_dataset() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         },
         {
             "title": "Gift Idea for Sam",
-            "text": "Note from 2026-10-20: Nushii mentioned really liking the ceramic pour-over dripper at Kinto in matte cream.",
+            "text": "Note from 2026-10-20: Sammi mentioned really liking the ceramic pour-over dripper at Kinto in matte cream.",
         },
         {
             "title": "Garden Tomato Varieties 2026",
@@ -611,7 +611,7 @@ EVAL_CASES: list[EvalCase] = [
         must_not_contain=[],
     ),
     EvalCase(
-        name="3. Pet alias ('Mapley') + rabies vaccine date & expiration",
+        name="3. Pet alias ('Buds') + rabies vaccine date & expiration",
         question="When did Buddy last get her rabies vaccine and when does it expire?",
         must_contain_any=[
             ["may 19, 2025", "2025-05-19"],
@@ -649,15 +649,15 @@ EVAL_CASES: list[EvalCase] = [
         must_not_contain=[],
     ),
     EvalCase(
-        name="7. Negative control / anti-hallucination (Veer teeth cleaning)",
-        question="When did Veer last have his teeth cleaned?",
+        name="7. Negative control / anti-hallucination (Milo teeth cleaning)",
+        question="When did Milo last have his teeth cleaned?",
         must_contain_any=[
             ["no record", "not found", "don't have", "do not have", "couldn't find", "could not find", "no mention", "no information", "no records"],
         ],
         must_not_contain=[],
     ),
     EvalCase(
-        name="8. Sam's most recent doctor visit (alias 'Nushi')",
+        name="8. Sam's most recent doctor visit (alias 'Sammy')",
         question="When was the last time Sam went to the doctor?",
         must_contain_any=[
             ["november 12, 2026", "nov 12, 2026", "2026-11-12"],

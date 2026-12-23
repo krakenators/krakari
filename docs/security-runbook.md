@@ -37,7 +37,8 @@ All production secrets live in **OpenBao** (`https://openbao.example.com`) and s
 | **`LLM_API_KEY`** (Cloud LLM) | 1. Revoke compromised key in provider console (Google AI Studio / OpenAI / OpenRouter).<br>2. Generate new key with spend cap.<br>3. `bao kv patch secret/family-rag/app LLM_API_KEY="<NEW_KEY>"` | Force ESO refresh + restart API & Worker (commands below). |
 | **Garage S3 (`S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY`)** | 1. On NAS Garage CLI: `garage key create krakari-rot-$(date +%Y%m%d)` and `garage bucket allow --read --write family-docs --key <NEW_KEY_ID>`.<br>2. Patch OpenBao `secret/family-rag/s3`.<br>3. Verify uploads work, then `garage key delete --yes <OLD_KEY_ID>`. | Force ESO refresh + restart API & Worker. |
 | **Authelia Secrets** (JWT, Session, Storage Encryption, OIDC HMAC) | 1. Generate 64-byte hex secrets (`openssl rand -hex 32`).<br>2. Patch OpenBao `secret/authelia/core`.<br>3. Restart Authelia + flush sessions (§3). | `kubectl -n authelia rollout restart deploy/authelia` |
-| **Google MCP OAuth** (`client_secret` / refresh tokens) | 1. Revoke OAuth client/token in Google Cloud Console & `myaccount.google.com/permissions`.<br>2. Delete persisted token file/secret in MCP pod volume & patch OpenBao `secret/family-rag/mcp`.<br>3. Cancel all pending MCP actions in Postgres (`UPDATE mcp_pending_actions SET status='cancelled' WHERE status='pending';`). | `kubectl -n family-rag rollout restart deploy/krakari-api` + MCP deployment(s). |
+| **Cloudflare Tunnel / Access Credentials** | 1. **Immediate ingress kill-switch:** `kubectl -n cloudflared scale deploy/cloudflared --replicas=0` (severs all public tunnel traffic in seconds while keeping LAN/Tailscale intact).<br>2. Rotate the scoped Cloudflare API token in Cloudflare Dashboard (**My Profile → API Tokens**).<br>3. If tunnel token is exposed, recreate the tunnel via Terraform (`terraform taint cloudflare_zero_trust_tunnel_cloudflared.krakari && terraform apply`) to re-seed OpenBao `secret/infra/cloudflared`. | `kubectl -n cloudflared annotate externalsecret cloudflared-tunnel-token force-sync="$(date +%s)" --overwrite && kubectl -n cloudflared rollout restart deploy/cloudflared` |
+| **Google OAuth Connector (`GOOGLE_CLIENT_SECRET`)** | 1. Rotate client secret in Google Cloud Console & revoke active user grants in `myaccount.google.com/permissions`.<br>2. Patch OpenBao `secret/family-rag/connectors` (`GOOGLE_CLIENT_SECRET`).<br>3. Clear stale encrypted tokens in Postgres (`DELETE FROM user_connectors WHERE provider='google';`) & cancel pending MCP actions (`UPDATE mcp_pending_actions SET status='cancelled' WHERE status='pending';`). | Force ESO refresh + restart API & Worker. |
 
 **Force External Secrets sync & rolling restart in `family-rag`:**
 ```bash
@@ -56,7 +57,14 @@ kubectl -n family-rag rollout status deploy/krakari-api deploy/krakari-worker --
 
 Use immediately if a device is lost/stolen, an account is compromised, or an unauthorized session is observed.
 
-### A. Revoke Active SSO Sessions (Authelia)
+### A. Revoke Active SSO Sessions (Cloudflare Access & Authelia)
+
+**Cloudflare Access (`AUTH_MODE=cloudflare`):**
+1. Open **Cloudflare One (Zero Trust) → Access → Users** (or **Logs → Access**), select the affected user, and click **Revoke active sessions** (immediately invalidates their 7-day `CF_Authorization` cookie across all devices).
+2. To block a user permanently at the edge, remove their email from `allowed_emails` in `terraform.tfvars` and re-run `terraform apply`.
+3. Self-service logout invalidates the current browser session via `https://<your-domain>/cdn-cgi/access/logout`.
+
+**Authelia (`AUTH_MODE=proxy`):**
 ```bash
 # Option 1 — Authelia backed by CNPG Postgres (`authelia` database)
 kubectl -n family-rag exec -i family-pg-1 -- \
@@ -111,12 +119,14 @@ spec:
     - Egress
 EOF
 
-# 2. HALT: scale API & Worker to zero replicas (stops all ingestion, chat, and MCP calls)
+# 2. HALT: sever external tunnel and scale API & Worker to zero replicas (stops all ingestion, chat, and MCP calls)
+kubectl -n cloudflared scale deploy/cloudflared --replicas=0
 kubectl -n family-rag scale deploy/krakari-api deploy/krakari-worker --replicas=0
 
 # To lift quarantine after remediation:
 # kubectl -n family-rag delete networkpolicy emergency-quarantine-deny-all
 # kubectl -n family-rag scale deploy/krakari-api deploy/krakari-worker --replicas=1
+# kubectl -n cloudflared scale deploy/cloudflared --replicas=2
 ```
 
 ### B. Forensics Collection (`agent_audit` + Falco + DB Timeline)
