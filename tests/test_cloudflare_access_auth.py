@@ -113,7 +113,7 @@ def test_rejects_expired_wrong_aud_wrong_iss_and_bad_signature():
         )
 
 
-def test_dual_path_proxy_mode_accepts_cloudflare_jwt_and_falls_back_to_authelia(monkeypatch):
+def test_strict_single_auth_mode_enforces_cloudflare_only_and_proxy_only(monkeypatch):
     priv, jwk = _make_rsa_key_and_jwk()
     now = time.time()
     token = _sign_jwt(
@@ -126,26 +126,42 @@ def test_dual_path_proxy_mode_accepts_cloudflare_jwt_and_falls_back_to_authelia(
         },
     )
 
-    monkeypatch.setenv("AUTH_MODE", "proxy")
     monkeypatch.setenv("CF_ACCESS_TEAM_DOMAIN", "krakenators.cloudflareaccess.com")
     monkeypatch.setenv("CF_ACCESS_AUD", "aud-prod-123")
     monkeypatch.setenv("CF_ACCESS_EMAIL_MAP", "sam@example.com=Sam")
-    get_settings.cache_clear()
 
     try:
-        # 1. External Cloudflare Tunnel request with valid Cf-Access-Jwt-Assertion -> zero double-login!
+        # --- AUTH_MODE=cloudflare: ONLY accepts valid RS256 Cloudflare JWTs ---
+        monkeypatch.setenv("AUTH_MODE", "cloudflare")
+        get_settings.cache_clear()
+
         with patch("app.services.cloudflare_access._fetch_jwks", return_value=[jwk]):
             ctx = get_user_context(request=None, remote_user=None, remote_groups=None, cf_access_jwt=token, cf_authorization=None, x_family_user=None, fb_session=None)
         assert ctx.username == "Sam"
         assert ctx.auth_mode == "cloudflare"
 
-        # 2. External request with spoofed/invalid Cf-Access-Jwt-Assertion -> fail closed 401!
+        # Forged Remote-User without Cloudflare JWT -> MUST fail closed 401!
+        with pytest.raises(HTTPException) as exc_info:
+            get_user_context(request=None, remote_user="Alex", remote_groups="admins", cf_access_jwt=None, cf_authorization=None, x_family_user=None, fb_session=None)
+        assert exc_info.value.status_code == 401
+
+        # Invalid Cloudflare JWT even with Remote-User present -> MUST fail closed 401!
         with patch("app.services.cloudflare_access._fetch_jwks", return_value=[jwk]):
             with pytest.raises(HTTPException) as exc_info:
                 get_user_context(request=None, remote_user="Alex", remote_groups=None, cf_access_jwt="bad.jwt.value", cf_authorization=None, x_family_user=None, fb_session=None)
         assert exc_info.value.status_code == 401
 
-        # 3. LAN Authelia request without Cf-Access-Jwt-Assertion -> falls through to Remote-User cleanly!
+        # --- AUTH_MODE=proxy: ONLY accepts Remote-User, ignores Cloudflare JWT ---
+        monkeypatch.setenv("AUTH_MODE", "proxy")
+        get_settings.cache_clear()
+
+        # Cloudflare JWT alone without Remote-User -> MUST fail closed 401!
+        with patch("app.services.cloudflare_access._fetch_jwks", return_value=[jwk]):
+            with pytest.raises(HTTPException) as exc_info:
+                get_user_context(request=None, remote_user=None, remote_groups=None, cf_access_jwt=token, cf_authorization=None, x_family_user=None, fb_session=None)
+        assert exc_info.value.status_code == 401
+
+        # Remote-User in proxy mode succeeds normally
         lan_ctx = get_user_context(request=None, remote_user="Alex", remote_groups="admins,parents", cf_access_jwt=None, cf_authorization=None, x_family_user=None, fb_session=None)
         assert lan_ctx.username == "Alex"
         assert lan_ctx.auth_mode == "proxy"
