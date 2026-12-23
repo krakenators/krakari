@@ -430,7 +430,7 @@ CAPTURE_TOOLS: list[dict[str, Any]] = [
                     "due_at": {"type": "string", "description": "Optional deadline date (YYYY-MM-DD or ISO timestamp)"},
                     "recurrence": {"type": "string", "description": "Optional repeat cadence (e.g. 'weekly', 'monthly', 'every_90_days')"},
                     "priority": {"type": "string", "enum": ["low", "normal", "high"]},
-                    "assignee": {"type": "string", "description": "Person responsible (e.g. 'Alex', 'Sam', or 'Household')"},
+                    "assignee": {"type": "string", "description": "Person responsible (e.g. a household member name or 'Household')"},
                     "visibility": {"type": "string", "description": "Circle scope: 'household', 'parents', or 'private'"},
                     "entities": {"type": "array", "items": {"type": "string"}},
                     "source_document_id": {"type": "string", "description": "Optional linked document UUID"},

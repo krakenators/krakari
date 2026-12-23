@@ -271,7 +271,7 @@
 				<div class="flex items-center gap-2">
 					<UploadActivityPill />
 
-					{#if appState.authMode === 'proxy' || appState.authMode === 'builtin'}
+					{#if appState.authMode !== 'local'}
 						<div
 							class="inline-flex items-center gap-1.5 rounded-full border border-stone-200/90 bg-stone-100/90 py-1 pr-1.5 pl-2.5 text-xs font-medium text-stone-800 dark:border-stone-700/80 dark:bg-stone-800/80 dark:text-stone-100"
 						>

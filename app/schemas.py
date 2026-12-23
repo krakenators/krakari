@@ -307,7 +307,7 @@ class ConfigResponse(BaseModel):
     is_admin: bool = False
     available_circles: list[str] = Field(default_factory=lambda: ["household", "parents", "private"])
     domain_policies: dict[str, dict[str, Any]] = Field(default_factory=dict)
-    auth_mode: Literal["local", "proxy", "builtin"] = "local"
+    auth_mode: Literal["local", "proxy", "builtin", "cloudflare"] = "local"
     needs_setup: bool = False
     logout_url: str | None = None
     embedding_model: str
@@ -342,6 +342,13 @@ class HouseholdMemberUpsert(BaseModel):
 class HouseholdConfigUpdate(BaseModel):
     circles: list[str] | None = None
     domain_policies: dict[str, dict[str, Any]] | None = None
+
+
+class HouseholdProfileUpdate(BaseModel):
+    household_name: str | None = Field(default=None, max_length=80)
+    ai_instructions: str | None = Field(default=None, max_length=2000)
+    default_shopping_lists: list[str] | None = None
+    pantry_locations: list[str] | None = None
 
 
 class TaskChecklistItem(BaseModel):

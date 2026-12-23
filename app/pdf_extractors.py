@@ -30,6 +30,71 @@ MAX_LAYOUT_DRAWINGS_PER_PAGE = 800
 _PDF_WORK_SEMAPHORE = threading.Semaphore(1)
 
 
+class OCRProvider(Protocol):
+    """Pluggable OCR backend protocol (e.g., `cloud_vision` default, local `rapidocr` in Phase 5B)."""
+
+    name: str
+
+    def is_available(self) -> bool:
+        """Return True when this OCR provider is configured and ready to process images."""
+        ...
+
+    def extract_text(
+        self,
+        image_bytes: bytes,
+        mime_type: str,
+        *,
+        filename: str = "image.jpg",
+    ) -> str:
+        """Extract plain/markdown text from raw image bytes."""
+        ...
+
+
+class CloudVisionOCRProvider:
+    """Default OCR provider delegating to the configured multimodal LLMClient."""
+
+    name = "cloud_vision"
+
+    def is_available(self) -> bool:
+        return bool(get_llm_client().enabled)
+
+    def extract_text(
+        self,
+        image_bytes: bytes,
+        mime_type: str,
+        *,
+        filename: str = "image.jpg",
+    ) -> str:
+        llm = get_llm_client()
+        if not llm.enabled:
+            raise ValueError("Vision OCR requires LLM_API_KEY (or an active AI provider) to be configured.")
+        return llm.extract_text_from_media(image_bytes, mime_type, filename=filename)
+
+
+_OCR_PROVIDERS: dict[str, Callable[[], OCRProvider]] = {
+    "cloud_vision": CloudVisionOCRProvider,
+}
+
+
+def register_ocr_provider(name: str, factory: Callable[[], OCRProvider]) -> None:
+    """Register a custom OCR backend (e.g., local offline `rapidocr` or `tesseract`)."""
+    _OCR_PROVIDERS[name.strip().lower()] = factory
+
+
+def available_ocr_providers() -> list[str]:
+    return sorted(_OCR_PROVIDERS.keys())
+
+
+def get_ocr_provider(backend: str | None = None) -> OCRProvider:
+    chosen = (backend or get_settings().ocr_backend or "cloud_vision").strip().lower()
+    factory = _OCR_PROVIDERS.get(chosen)
+    if factory is None:
+        raise ValueError(
+            f"Unknown OCR_BACKEND='{chosen}'. Available backends: {', '.join(available_ocr_providers())}"
+        )
+    return factory()
+
+
 class PDFExtractor(Protocol):
     name: str
 
@@ -39,8 +104,9 @@ class PDFExtractor(Protocol):
         filename: str,
         *,
         progress_cb: ProgressCallback | None = None,
-        max_ocr_pages: int = DEFAULT_MAX_PDF_OCR_PAGES,
+        max_ocr_pages: int | None = None,
         use_layout_markdown: bool = True,
+        ocr_backend: str | None = None,
     ) -> tuple[str, bool, int]:
         """Return `(extracted_markdown_text, used_vision_ocr, page_count)`."""
         ...
@@ -74,11 +140,18 @@ class PyMuPDFExtractor:
         filename: str,
         *,
         progress_cb: ProgressCallback | None = None,
-        max_ocr_pages: int = DEFAULT_MAX_PDF_OCR_PAGES,
+        max_ocr_pages: int | None = None,
         use_layout_markdown: bool = True,
+        ocr_backend: str | None = None,
     ) -> tuple[str, bool, int]:
         import pymupdf
         import pymupdf4llm
+
+        effective_max_ocr = (
+            max_ocr_pages
+            if max_ocr_pages is not None
+            else max(1, int(get_settings().max_pdf_ocr_pages or DEFAULT_MAX_PDF_OCR_PAGES))
+        )
 
         used_ocr = False
         page_count = 0
@@ -135,12 +208,12 @@ class PyMuPDFExtractor:
 
         md_text = "\n\n".join(page_texts).strip()
 
-        # Phase 2: Selective Vision OCR on scanned pages (lock only for local pixmap render,
-        # release during network HTTP call so concurrent worker jobs still overlap I/O)
+        # Phase 2: Selective OCR on scanned pages via pluggable OCRProvider (lock only for local
+        # pixmap render, release during network/OCR call so concurrent worker jobs still overlap I/O)
         if scanned_indices:
-            llm = get_llm_client()
-            if llm.enabled:
-                ocr_targets = scanned_indices[:max_ocr_pages]
+            ocr_provider = get_ocr_provider(ocr_backend)
+            if ocr_provider.is_available():
+                ocr_targets = scanned_indices[:effective_max_ocr]
                 total_ocr = len(ocr_targets)
                 ocr_sections: list[str] = []
                 for pos, idx in enumerate(ocr_targets, start=1):
@@ -148,7 +221,7 @@ class PyMuPDFExtractor:
                         progress_cb(
                             "ocr",
                             {
-                                "message": f"Running Vision OCR (page {pos}/{total_ocr})…",
+                                "message": f"Running OCR ({ocr_provider.name}, page {pos}/{total_ocr})…",
                                 "done": pos - 1,
                                 "total": total_ocr,
                             },
@@ -161,7 +234,7 @@ class PyMuPDFExtractor:
                             finally:
                                 doc.close()
                                 pymupdf.TOOLS.store_shrink(100)
-                        page_ocr = llm.extract_text_from_media(
+                        page_ocr = ocr_provider.extract_text(
                             jpeg_bytes,
                             "image/jpeg",
                             filename=f"{filename}#page-{idx + 1}",

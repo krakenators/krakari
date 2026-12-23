@@ -15,6 +15,7 @@ import type {
 	HouseholdConfig,
 	HouseholdList,
 	HouseholdMember,
+	HouseholdProfile,
 	HybridSearchResponse,
 	IngestResponse,
 	InlineObjectLinkInput,
@@ -28,6 +29,7 @@ import type {
 	QueueActivityResponse,
 	RecipeSummary,
 	ResolvedObjectLink,
+	UiAuthMode,
 	TaskChecklistItem,
 	TaskItem,
 	VisibilityScope
@@ -42,13 +44,13 @@ export interface StreamTurnCallbacks {
 }
 
 let activeUserResolver: () => string = () => 'Admin';
-let authModeResolver: () => 'local' | 'proxy' | 'builtin' = () => 'local';
+let authModeResolver: () => UiAuthMode = () => 'local';
 
 export function setActiveUserResolver(resolver: () => string): void {
 	activeUserResolver = resolver;
 }
 
-export function setAuthModeResolver(resolver: () => 'local' | 'proxy' | 'builtin'): void {
+export function setAuthModeResolver(resolver: () => UiAuthMode): void {
 	authModeResolver = resolver;
 }
 
@@ -563,6 +565,17 @@ export const api = {
 		domain_policies?: Record<string, { default_visibility: string; allowed_circles: string[] }>;
 	}): Promise<HouseholdConfig> {
 		return apiFetch<HouseholdConfig>('/api/household/config', {
+			method: 'PATCH',
+			body: JSON.stringify(payload)
+		});
+	},
+
+	getHouseholdProfile(): Promise<HouseholdProfile> {
+		return apiFetch<HouseholdProfile>('/api/household/profile');
+	},
+
+	updateHouseholdProfile(payload: Partial<HouseholdProfile>): Promise<HouseholdProfile> {
+		return apiFetch<HouseholdProfile>('/api/household/profile', {
 			method: 'PATCH',
 			body: JSON.stringify(payload)
 		});

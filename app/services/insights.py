@@ -5,7 +5,7 @@ from typing import Any
 from app.db import get_conn
 from app.mcp_client import get_mcp_manager
 from app.services.entities import list_core_entities
-from app.services.google_connector import get_google_calendar_today
+from app.services.connectors import get_all_connector_briefing_events
 from app.services.household import shared_circles_for_sql
 from app.services.kitchen import list_pantry_items
 from app.services.tasks import list_tasks
@@ -478,13 +478,13 @@ def get_insights(
         mcp_cal = []
 
     try:
-        google_cal = get_google_calendar_today(username=current_user, reference_date=today)
+        connector_cal = get_all_connector_briefing_events(username=current_user, reference_date=today)
     except Exception:
-        google_cal = []
+        connector_cal = []
 
     seen_cal: set[tuple[str, str]] = set()
     calendar_today: list[dict[str, Any]] = []
-    for ev in [*google_cal, *mcp_cal]:
+    for ev in [*connector_cal, *mcp_cal]:
         key = (str(ev.get("title") or ev.get("summary") or "").lower(), str(ev.get("start") or ""))
         if key not in seen_cal:
             seen_cal.add(key)

@@ -44,6 +44,9 @@ DEFAULT_DOMAIN_POLICIES: dict[str, dict[str, Any]] = {
     "finance": {"default_visibility": "parents", "allowed_circles": ["parents"]},
 }
 
+DEFAULT_SHOPPING_LISTS: list[str] = ["Groceries", "Costco"]
+DEFAULT_PANTRY_LOCATIONS: list[str] = ["fridge", "freezer", "pantry", "backstock"]
+
 
 class MemberDeactivatedError(PermissionError):
     """Raised when a deactivated household member attempts to access the API."""
@@ -207,7 +210,7 @@ def _get_db_settings_cached() -> dict[str, Any] | None:
     try:
         with get_conn() as conn:
             rows = conn.execute(
-                "SELECT key, value FROM household_settings WHERE key IN ('circles', 'domain_policies')"
+                "SELECT key, value FROM household_settings WHERE key IN ('circles', 'domain_policies', 'profile')"
             ).fetchall()
         data = {str(r["key"]): r["value"] for r in rows}
         with _CACHE_LOCK:
@@ -269,7 +272,111 @@ def get_household_config() -> dict[str, Any]:
         "circles": circles,
         "domain_policies": domain_policies,
         "members": list_household_members(),
+        "profile": get_household_profile(),
     }
+
+
+def _clean_string_list(values: Any, fallback: list[str], *, lower: bool = False, max_items: int = 20) -> list[str]:
+    if not isinstance(values, list):
+        return list(fallback)
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        item = str(raw or "").strip()
+        if lower:
+            item = item.lower()
+        if not item or len(item) > 48:
+            continue
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+        if len(out) >= max_items:
+            break
+    return out or list(fallback)
+
+
+def get_household_profile() -> dict[str, Any]:
+    """Return configurable household profile preferences (backed by `household_settings['profile']`)."""
+    default_name = (get_settings().household_name or "Krakari").strip() or "Krakari"
+    profile: dict[str, Any] = {
+        "household_name": default_name,
+        "ai_instructions": "",
+        "default_shopping_lists": list(DEFAULT_SHOPPING_LISTS),
+        "pantry_locations": list(DEFAULT_PANTRY_LOCATIONS),
+    }
+    raw_settings = _get_db_settings_cached()
+    if raw_settings and isinstance(raw_settings.get("profile"), dict):
+        saved = raw_settings["profile"]
+        saved_name = str(saved.get("household_name") or "").strip()
+        if saved_name:
+            profile["household_name"] = saved_name[:80]
+        if isinstance(saved.get("ai_instructions"), str):
+            profile["ai_instructions"] = saved["ai_instructions"].strip()[:2000]
+        profile["default_shopping_lists"] = _clean_string_list(
+            saved.get("default_shopping_lists"), DEFAULT_SHOPPING_LISTS
+        )
+        profile["pantry_locations"] = _clean_string_list(
+            saved.get("pantry_locations"), DEFAULT_PANTRY_LOCATIONS, lower=True
+        )
+    return profile
+
+
+def update_household_profile(
+    *,
+    household_name: str | None = None,
+    ai_instructions: str | None = None,
+    default_shopping_lists: list[str] | None = None,
+    pantry_locations: list[str] | None = None,
+) -> dict[str, Any]:
+    """Persist updated household profile preferences into `household_settings`."""
+    current = get_household_profile()
+    updated = dict(current)
+    if household_name is not None:
+        cleaned_name = household_name.strip()[:80]
+        if cleaned_name:
+            updated["household_name"] = cleaned_name
+    if ai_instructions is not None:
+        updated["ai_instructions"] = ai_instructions.strip()[:2000]
+    if default_shopping_lists is not None:
+        updated["default_shopping_lists"] = _clean_string_list(
+            default_shopping_lists, DEFAULT_SHOPPING_LISTS
+        )
+    if pantry_locations is not None:
+        updated["pantry_locations"] = _clean_string_list(
+            pantry_locations, DEFAULT_PANTRY_LOCATIONS, lower=True
+        )
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO household_settings (key, value)
+            VALUES ('profile', %s::jsonb)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """,
+            (json.dumps(updated),),
+        )
+        conn.commit()
+    invalidate_household_cache()
+    return get_household_profile()
+
+
+def get_household_ai_instructions_prompt() -> str:
+    """Build an optional system prompt block from the configured Household Profile."""
+    profile = get_household_profile()
+    lines: list[str] = []
+    instructions = (profile.get("ai_instructions") or "").strip()
+    if instructions:
+        lines.append(f"- Household preferences & custom instructions: {instructions}")
+    lists = profile.get("default_shopping_lists") or []
+    if lists and lists != DEFAULT_SHOPPING_LISTS:
+        lines.append(f"- Default shopping lists for this household: {', '.join(lists)}")
+    locs = profile.get("pantry_locations") or []
+    if locs and locs != DEFAULT_PANTRY_LOCATIONS:
+        lines.append(f"- Pantry storage locations for this household: {', '.join(locs)}")
+    if not lines:
+        return ""
+    return "HOUSEHOLD PROFILE & PREFERENCES:\n" + "\n".join(lines)
 
 
 def upsert_household_member(

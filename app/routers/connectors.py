@@ -14,8 +14,8 @@ from app.services.connectors import (
     complete_oauth_callback,
     disconnect_connector,
     list_user_connectors,
+    test_connector,
 )
-from app.services.google_connector import test_google_connector
 
 router = APIRouter(prefix="/api/connectors", tags=["connectors"])
 
@@ -88,10 +88,10 @@ def api_test_connector(
     provider: str,
     user: UserContext = Depends(get_user_context),
 ) -> dict[str, Any]:
-    pid = provider.strip().lower()
-    if pid != "google":
-        raise HTTPException(status_code=404, detail=f"Unsupported connector: {provider}")
-    return test_google_connector(user.username)
+    try:
+        return test_connector(user.username, provider)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.delete("/{provider}")

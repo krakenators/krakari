@@ -25,7 +25,11 @@ from app.schemas import (
     TaskUpdate,
 )
 from app.services.entities import list_core_entities, lookup_entity
-from app.services.household import normalize_circle, shared_circles_for_sql
+from app.services.household import (
+    get_household_ai_instructions_prompt,
+    normalize_circle,
+    shared_circles_for_sql,
+)
 from app.services.ingest import ingest_file_from_path, ingest_note, refine_document
 from app.services.kitchen import (
     adapt_recipe,
@@ -36,7 +40,7 @@ from app.services.kitchen import (
     upsert_pantry_item,
 )
 from app.services.search import get_document_by_id, hybrid_search, query_events
-from app.services.google_connector import call_connector_tool, get_connector_tools_for_user
+from app.services.connectors import call_registered_connector_tool, get_all_connector_tools_for_user
 from app.services.mcp_actions import create_pending_action
 from app.services.tasks import create_task, list_tasks, update_task
 
@@ -917,7 +921,7 @@ def _build_tool_executor(
                     resp["message"] = f"{decision.policy_warning} {resp['message']}"
                 return resp
             if mcp_tool.server_name.startswith("connector_"):
-                mcp_result = call_connector_tool(
+                mcp_result = call_registered_connector_tool(
                     server_name=mcp_tool.server_name,
                     tool_name=mcp_tool.raw_name,
                     arguments=args,
@@ -976,6 +980,8 @@ def run_rag_ask(
     collected_sources: dict[str, dict[str, Any]] = {}
     reg_tools = tool_registry.list_schemas(allow_capture=False)
     reg_prompt = tool_registry.system_prompt_snippets()
+    profile_prompt = get_household_ai_instructions_prompt()
+    combined_prompt = "\n\n".join(p for p in (reg_prompt, profile_prompt) if p) or None
     answer, tool_calls_used = llm.answer_with_tools(
         question=question,
         tool_executor=_build_tool_executor(
@@ -989,7 +995,7 @@ def run_rag_ask(
         tuning=tuning,
         current_user=current_user,
         extra_tools=reg_tools or None,
-        extra_system_prompt=reg_prompt or None,
+        extra_system_prompt=combined_prompt,
     )
     answer = _apply_output_guardrails(answer)
     return answer, select_relevant_sources(collected_sources, answer), tool_calls_used
@@ -1199,11 +1205,12 @@ def post_thread_message(
     mcp_tools, mcp_tool_map, mcp_prompt = get_mcp_manager().get_tools_for_user(
         owner_user, user_circles
     )
-    conn_tools, conn_tool_map, conn_prompt = get_connector_tools_for_user(owner_user)
+    conn_tools, conn_tool_map, conn_prompt = get_all_connector_tools_for_user(owner_user)
     if conn_tools:
         mcp_tools = [*mcp_tools, *conn_tools]
         mcp_tool_map = {**mcp_tool_map, **conn_tool_map}
-        mcp_prompt = "\n\n".join(p for p in (mcp_prompt, conn_prompt) if p)
+    profile_prompt = get_household_ai_instructions_prompt()
+    mcp_prompt = "\n\n".join(p for p in (mcp_prompt, conn_prompt, profile_prompt) if p)
     answer, tool_calls_used = llm.answer_with_tools(
         question=question,
         tool_executor=_build_tool_executor(
@@ -1345,11 +1352,12 @@ def stream_thread_message(
     mcp_tools, mcp_tool_map, mcp_prompt = get_mcp_manager().get_tools_for_user(
         owner_user, user_circles
     )
-    conn_tools, conn_tool_map, conn_prompt = get_connector_tools_for_user(owner_user)
+    conn_tools, conn_tool_map, conn_prompt = get_all_connector_tools_for_user(owner_user)
     if conn_tools:
         mcp_tools = [*mcp_tools, *conn_tools]
         mcp_tool_map = {**mcp_tool_map, **conn_tool_map}
-        mcp_prompt = "\n\n".join(p for p in (mcp_prompt, conn_prompt) if p)
+    profile_prompt = get_household_ai_instructions_prompt()
+    mcp_prompt = "\n\n".join(p for p in (mcp_prompt, conn_prompt, profile_prompt) if p)
     reg_tools = tool_registry.list_schemas(allow_capture=True)
     reg_labels = tool_registry.tool_labels()
     reg_prompt = tool_registry.system_prompt_snippets()

@@ -7,11 +7,13 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Response
 
 from app.auth import UserContext, get_user_context
-from app.schemas import HouseholdConfigUpdate, HouseholdMemberUpsert
+from app.schemas import HouseholdConfigUpdate, HouseholdMemberUpsert, HouseholdProfileUpdate
 from app.services.household import (
     delete_household_member,
     get_household_config,
+    get_household_profile,
     update_household_config,
+    update_household_profile,
     upsert_household_member,
 )
 
@@ -35,6 +37,26 @@ def api_update_household_config(
     if not user.is_admin:
         raise HTTPException(status_code=403, detail="Admin circle required to update household permissions.")
     return update_household_config(circles=payload.circles, domain_policies=payload.domain_policies)
+
+
+@router.get("/profile")
+def api_get_household_profile(user: UserContext = Depends(get_user_context)) -> dict[str, Any]:
+    return get_household_profile()
+
+
+@router.patch("/profile")
+def api_update_household_profile(
+    payload: HouseholdProfileUpdate,
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin circle required to update household profile settings.")
+    return update_household_profile(
+        household_name=payload.household_name,
+        ai_instructions=payload.ai_instructions,
+        default_shopping_lists=payload.default_shopping_lists,
+        pantry_locations=payload.pantry_locations,
+    )
 
 
 @router.put("/members")
