@@ -199,19 +199,18 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
   - Extend Sprint C's pluggable `BlobStore` (`local`, `s3`) with a **Settings → Storage** UI supporting presets for **Local Disk**, **Cloudflare R2**, **Backblaze B2**, **AWS S3**, **MinIO / Garage**, and **Google Drive**
   - Add `GoogleDriveBlobStore` reusing the Phase 2E **Google OAuth Connector** so non-technical households can store PDFs & photos directly in a `Krakari/` folder in their own Google Drive with zero S3 setup
   - Persist `storage_backend` per document (`documents.storage_backend`) + add a background worker **"Migrate Existing Files"** job so switching storage backends later never breaks older attachments
-- [ ] **Pluggable `NotificationChannel` Registry & De-Hardcoding `example.com` (`app/services/notifications.py`):**
-  - Replace hardcoded `example.com` fallback strings (`ntfy_public_url`, `smtp_from`, `vapid_subject`) with explicit configuration (`NTFY_PUBLIC_URL`, etc.)
-  - Extract a `NotificationChannel` plugin registry (`ntfy`, `webpush`, `smtp`, plus **Resend / Amazon SES HTTPS API** over port `443`, **Pushover**, **Slack / Discord / Telegram webhooks**) configurable from Settings
-- [ ] **Pluggable `OCRProvider` & Unified Ingest Limits (`app/services/ingest.py`, `app/pdf_extractors.py`):**
-  - Extract an `OCRProvider` interface (`cloud_vision` default + optional offline `rapidocr` / `tesseract` for privacy-first "no-cloud" installs)
-  - Unify `MAX_PDF_OCR_PAGES` (currently `12` in `ingest.py` vs `25` in `pdf_extractors.py`) and `max_upload_mb` into admin configuration
-- [ ] **Formal `ConnectorProvider` Plugin Interface (`app/services/connectors.py`):**
-  - Refactor provider branching into a `ConnectorProvider` protocol (`authorize_url`, `exchange_code`, `refresh_token`, `revoke`, `get_tools`, `call_tool`, `get_briefing_items`) registered in a provider map so Microsoft 365, Apple iCloud (CalDAV), Notion, Todoist, and Home Assistant drop in cleanly with zero router changes
-- [ ] **Household Customization Entities & De-Hardcoding Personal Defaults (`app/config.py`, `app/services/chat.py`, `app/llm.py`):**
-  - Replace remaining hardcoded `"Alex"` / `"Sam"` fallbacks in `chat.py`, `kitchen_recipes.py`, `config.py`, and prompt examples with `settings.default_user` / active household admin
-  - Add configurable **Household Profile Settings** in `app_settings`: custom **AI Household Instructions** (e.g., preferred units, tone, household context), **Default Shopping Lists** (`Groceries`, `Costco`, `Target`, etc.), and **Custom Pantry Locations**
-- [ ] **Hosting & Multi-Tenancy Strategy Decision (Commercial SaaS):**
-  - Decide between **isolated DB/container per household** (strongest privacy & zero cross-tenant blast radius) vs. adding `household_id` tenant scoping across `app_settings`, `user_connectors`, and core tables before launching hosted multi-tenant plans
+- [x] **Pluggable `NotificationChannel` Registry & De-Hardcoding `example.com` (`app/services/notifications.py`):**
+  - Removed hardcoded `example.com` fallback strings (`smtp_from`, `vapid_subject`) in favor of explicit config / dynamic `PUBLIC_BASE_URL` derivation
+  - Extracted a formal `NotificationChannel` protocol + registry (`ntfy`, `webpush`, `email`, extensible via `register_notification_channel(...)` for future **Resend / Amazon SES HTTPS API**, **Pushover**, **Slack / Discord / Telegram**)
+- [x] **Pluggable `OCRProvider` & Unified Ingest Limits (`app/services/ingest.py`, `app/pdf_extractors.py`):**
+  - Extracted a formal `OCRProvider` protocol + registry (`cloud_vision` default via `OCR_BACKEND`, ready for Phase 5B offline `rapidocr` / `tesseract` via `register_ocr_provider(...)`)
+  - Unified `MAX_PDF_OCR_PAGES` into `Settings.max_pdf_ocr_pages` (`25` default) across both `ingest.py` and `pdf_extractors.py`
+- [x] **Formal `ConnectorProvider` Plugin Interface (`app/services/connectors.py`):**
+  - Refactored provider branching into a `ConnectorProvider` protocol (`is_configured`, `authorize_url`, `exchange_code`, `refresh_token`, `revoke_token`, `test_connection`, `get_tools`, `call_tool`, `get_briefing_items`) registered in `_CONNECTOR_PROVIDERS` so Microsoft 365, Apple iCloud (CalDAV), Notion, Todoist, and Home Assistant drop in cleanly with zero router changes
+- [x] **Household Customization & Profile Settings (`app/services/household.py`, `Settings → Household Profile`):**
+  - Scrubbed hardcoded `"Alex"` / `"Sam"` task-assignee defaults and added configurable **Household Profile Settings** (`household_name`, **AI Household Instructions** injected into Chat prompts, **Default Shopping Lists**, and **Pantry Storage Locations**) editable from Settings
+- [x] **Hosting & Multi-Tenancy Strategy Decision ([ADR 0001](./adr/0001-single-tenant-isolation.md)):**
+  - Adopted **Option A — Single-Tenant Isolated Instance & Database per Household** (strongest privacy & zero cross-tenant blast radius, paired with Docker Compose & Crossplane compositions)
 
 ---
 

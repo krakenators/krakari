@@ -252,10 +252,18 @@ export interface HouseholdMember {
 	active: boolean;
 }
 
+export interface HouseholdProfile {
+	household_name: string;
+	ai_instructions: string;
+	default_shopping_lists: string[];
+	pantry_locations: string[];
+}
+
 export interface HouseholdConfig {
 	circles: string[];
 	domain_policies: Record<string, { default_visibility: string; allowed_circles: string[] }>;
 	members: HouseholdMember[];
+	profile?: HouseholdProfile;
 	current_user?: string;
 	current_user_circles?: string[];
 	is_admin?: boolean;

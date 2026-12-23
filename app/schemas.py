@@ -344,6 +344,13 @@ class HouseholdConfigUpdate(BaseModel):
     domain_policies: dict[str, dict[str, Any]] | None = None
 
 
+class HouseholdProfileUpdate(BaseModel):
+    household_name: str | None = Field(default=None, max_length=80)
+    ai_instructions: str | None = Field(default=None, max_length=2000)
+    default_shopping_lists: list[str] | None = None
+    pantry_locations: list[str] | None = None
+
+
 class TaskChecklistItem(BaseModel):
     text: str = Field(..., min_length=1, max_length=300)
     done: bool = False

@@ -15,7 +15,7 @@ from uuid import UUID
 
 from app.db import get_conn
 from app.mcp_client import DiscoveredMCPTool, get_mcp_manager
-from app.services.google_connector import call_connector_tool
+from app.services.connectors import call_registered_connector_tool
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +186,7 @@ def approve_pending_action(
     manager = get_mcp_manager()
     try:
         if str(action["server_name"]).startswith("connector_"):
-            result = call_connector_tool(
+            result = call_registered_connector_tool(
                 server_name=action["server_name"],
                 tool_name=action["tool_name"],
                 arguments=action.get("arguments") or {},

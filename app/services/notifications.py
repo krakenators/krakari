@@ -19,10 +19,11 @@ import json
 import logging
 import smtplib
 import time
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
-from typing import Any
-from urllib.parse import quote
+from typing import Any, Protocol
+from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -491,7 +492,9 @@ def send_email(
     host = (settings.smtp_host or "").strip()
     if not host:
         raise RuntimeError("SMTP_HOST is not configured.")
-    from_addr = (settings.smtp_from or settings.smtp_username or "krakari@example.com").strip()
+    from_addr = (settings.smtp_from or settings.smtp_username or "").strip()
+    if not from_addr:
+        raise RuntimeError("SMTP_FROM or SMTP_USERNAME must be configured to send email notifications.")
 
     msg = EmailMessage()
     msg["Subject"] = subject
@@ -549,6 +552,10 @@ def send_webpush(
             "tag": tag or "krakari",
         }
     )
+    vapid_sub = (settings.vapid_subject or "").strip()
+    if not vapid_sub:
+        pub_host = urlparse((settings.public_base_url or "").strip()).hostname or "localhost"
+        vapid_sub = f"mailto:noreply@{pub_host}"
     sent = 0
     stale_ids: list[str] = []
     for sub in subs:
@@ -560,7 +567,7 @@ def send_webpush(
                 },
                 data=payload,
                 vapid_private_key=priv,
-                vapid_claims={"sub": settings.vapid_subject or "mailto:admin@example.com"},
+                vapid_claims={"sub": vapid_sub},
                 ttl=3600,
             )
             sent += 1
@@ -698,6 +705,114 @@ def render_daily_digest(
     }
 
 
+@dataclass(frozen=True)
+class NotificationMessage:
+    """Normalized notification payload dispatched to registered NotificationChannel plugins."""
+
+    kind: str
+    title: str
+    text_body: str
+    html_body: str | None = None
+    priority: int = 3
+    tags: list[str] | None = None
+    click_url: str | None = None
+    ntfy_actions: list[str] | None = None
+
+
+class NotificationChannel(Protocol):
+    """Pluggable delivery channel protocol (ntfy, SMTP email, Web Push, Resend/SES, webhooks)."""
+
+    name: str
+
+    def is_enabled(self, prefs: dict[str, Any]) -> bool: ...
+
+    def deliver(self, username: str, msg: NotificationMessage, prefs: dict[str, Any]) -> tuple[str, str]:
+        """Deliver notification and return `(delivery_status, human_result)`."""
+        ...
+
+
+class NtfyNotificationChannel:
+    name = "ntfy"
+
+    def is_enabled(self, prefs: dict[str, Any]) -> bool:
+        return bool(prefs.get("ntfy_enabled") and prefs.get("ntfy_topic"))
+
+    def deliver(self, username: str, msg: NotificationMessage, prefs: dict[str, Any]) -> tuple[str, str]:
+        ntfy_click = (
+            msg.click_url
+            if (msg.click_url and msg.click_url.startswith(("http://", "https://")))
+            else (get_settings().public_base_url or None)
+        )
+        send_ntfy(
+            topic=str(prefs["ntfy_topic"]),
+            title=msg.title,
+            message=msg.text_body,
+            priority=msg.priority,
+            tags=msg.tags,
+            click_url=ntfy_click,
+            actions=msg.ntfy_actions,
+        )
+        return "sent", "sent"
+
+
+class EmailSmtpNotificationChannel:
+    name = "email"
+
+    def is_enabled(self, prefs: dict[str, Any]) -> bool:
+        return bool(prefs.get("email_enabled") and prefs.get("email_address"))
+
+    def deliver(self, username: str, msg: NotificationMessage, prefs: dict[str, Any]) -> tuple[str, str]:
+        send_email(
+            to_address=str(prefs["email_address"]),
+            subject=msg.title,
+            text_body=msg.text_body,
+            html_body=msg.html_body,
+        )
+        return "sent", "sent"
+
+
+class WebPushNotificationChannel:
+    name = "webpush"
+
+    def is_enabled(self, prefs: dict[str, Any]) -> bool:
+        return bool(prefs.get("webpush_enabled"))
+
+    def deliver(self, username: str, msg: NotificationMessage, prefs: dict[str, Any]) -> tuple[str, str]:
+        count = send_webpush(
+            username=username,
+            title=msg.title,
+            body=msg.text_body[:240],
+            url=msg.click_url or (get_settings().public_base_url or "/"),
+            tag=f"fb-{msg.kind}",
+        )
+        status = "sent" if count > 0 else "skipped"
+        return status, f"{status} ({count} devices)"
+
+
+_NOTIFICATION_CHANNELS: dict[str, NotificationChannel] = {
+    "ntfy": NtfyNotificationChannel(),
+    "email": EmailSmtpNotificationChannel(),
+    "webpush": WebPushNotificationChannel(),
+}
+
+
+def register_notification_channel(channel: NotificationChannel) -> None:
+    """Register a custom NotificationChannel plugin (e.g., Resend, SES, Slack, Discord, Pushover)."""
+    _NOTIFICATION_CHANNELS[channel.name.strip().lower()] = channel
+
+
+def unregister_notification_channel(name: str) -> None:
+    _NOTIFICATION_CHANNELS.pop(name.strip().lower(), None)
+
+
+def available_notification_channels() -> list[str]:
+    return sorted(_NOTIFICATION_CHANNELS.keys())
+
+
+def get_notification_channel(name: str) -> NotificationChannel | None:
+    return _NOTIFICATION_CHANNELS.get(name.strip().lower())
+
+
 def dispatch_to_user(
     *,
     username: str,
@@ -711,61 +826,30 @@ def dispatch_to_user(
     ntfy_actions: list[str] | None = None,
     prefs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Send a notification across all channels enabled for `username`."""
+    """Send a notification across all registered channels enabled for `username`."""
     user_prefs = prefs or get_user_preferences(username)
+    msg = NotificationMessage(
+        kind=kind,
+        title=title,
+        text_body=text_body,
+        html_body=html_body,
+        priority=priority,
+        tags=tags,
+        click_url=click_url,
+        ntfy_actions=ntfy_actions,
+    )
     results: dict[str, str] = {}
 
-    if user_prefs.get("ntfy_enabled") and user_prefs.get("ntfy_topic"):
+    for channel_name, channel in list(_NOTIFICATION_CHANNELS.items()):
+        if not channel.is_enabled(user_prefs):
+            continue
         try:
-            ntfy_click = (
-                click_url
-                if (click_url and click_url.startswith(("http://", "https://")))
-                else (get_settings().public_base_url or None)
-            )
-            send_ntfy(
-                topic=str(user_prefs["ntfy_topic"]),
-                title=title,
-                message=text_body,
-                priority=priority,
-                tags=tags,
-                click_url=ntfy_click,
-                actions=ntfy_actions,
-            )
-            results["ntfy"] = "sent"
-            _log_delivery(username, kind, "ntfy", "sent", title)
+            status, detail = channel.deliver(username, msg, user_prefs)
+            results[channel_name] = detail
+            _log_delivery(username, kind, channel_name, status, title)
         except Exception as exc:
-            results["ntfy"] = f"failed: {exc}"
-            _log_delivery(username, kind, "ntfy", "failed", title, str(exc))
-
-    if user_prefs.get("email_enabled") and user_prefs.get("email_address"):
-        try:
-            send_email(
-                to_address=str(user_prefs["email_address"]),
-                subject=title,
-                text_body=text_body,
-                html_body=html_body,
-            )
-            results["email"] = "sent"
-            _log_delivery(username, kind, "email", "sent", title)
-        except Exception as exc:
-            results["email"] = f"failed: {exc}"
-            _log_delivery(username, kind, "email", "failed", title, str(exc))
-
-    if user_prefs.get("webpush_enabled"):
-        try:
-            count = send_webpush(
-                username=username,
-                title=title,
-                body=text_body[:240],
-                url=click_url or (get_settings().public_base_url or "/"),
-                tag=f"fb-{kind}",
-            )
-            status = "sent" if count > 0 else "skipped"
-            results["webpush"] = f"{status} ({count} devices)"
-            _log_delivery(username, kind, "webpush", status, title)
-        except Exception as exc:
-            results["webpush"] = f"failed: {exc}"
-            _log_delivery(username, kind, "webpush", "failed", title, str(exc))
+            results[channel_name] = f"failed: {exc}"
+            _log_delivery(username, kind, channel_name, "failed", title, str(exc))
 
     return results
 

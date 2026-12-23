@@ -12,11 +12,10 @@ class Settings(BaseSettings):
     family_profiles: str = "Alex,Sam"
     default_user: str = "Alex"
 
-    # Authentication mode: "dev_insecure" (LAN switcher), "proxy" (Authelia/Authentik),
-    # "cloudflare" (Cloudflare Access JWT), or "builtin" (cookie sessions).
-    # Note: legacy `AUTH_REQUIRE_PROXY_HEADER=true` automatically activates "proxy" mode.
-    # When `CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD` are set, `Cf-Access-Jwt-Assertion` is also
-    # verified automatically in `proxy` and `dev_insecure` modes so Cloudflare Tunnel + LAN coexist.
+    # Authentication mode (strictly single-mode; no cross-mode fallback):
+    # "dev_insecure" (LAN switcher), "proxy" (Authelia/Authentik),
+    # "cloudflare" (Cloudflare Access RS256 JWT), or "builtin" (cookie sessions).
+    # Note: legacy `AUTH_REQUIRE_PROXY_HEADER=true` activates "proxy" mode when `AUTH_MODE` is unset.
     auth_mode: str = ""
     auth_require_proxy_header: bool = False
     auth_proxy_user_header: str = "Remote-User"
@@ -54,8 +53,11 @@ class Settings(BaseSettings):
     s3_secret_access_key: str = ""
     s3_addressing_style: str = "path"
 
-    # Pluggable PDF extraction backend (`pymupdf` default; custom extractors via register_pdf_extractor)
+    # Pluggable PDF & OCR extraction backends (`pymupdf` / `cloud_vision` defaults;
+    # custom backends via register_pdf_extractor / register_ocr_provider)
     pdf_backend: str = "pymupdf"
+    ocr_backend: str = "cloud_vision"
+    max_pdf_ocr_pages: int = 25
 
     # Chunking defaults
     chunk_max_chars: int = 1200
@@ -102,7 +104,7 @@ class Settings(BaseSettings):
     smtp_use_tls: bool = True
     vapid_public_key: str = ""
     vapid_private_key: str = ""
-    vapid_subject: str = "mailto:admin@example.com"
+    vapid_subject: str = ""  # Optional e.g. "mailto:admin@your-domain.com" (auto-derived from PUBLIC_BASE_URL if unset)
 
     # Zero-Friction Connectors & Token Vault (Phase 2E)
     app_encryption_key: str = ""  # Optional master key for encrypting OAuth tokens & auto-secrets in Postgres

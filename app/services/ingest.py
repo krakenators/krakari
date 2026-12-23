@@ -18,7 +18,7 @@ from app.db import get_conn
 from app.embeddings import EmbeddingClient
 from app.guardrails import get_guardrail_pipeline, wrap_untrusted_context
 from app.llm import LLMClient
-from app.pdf_extractors import get_pdf_extractor
+from app.pdf_extractors import get_ocr_provider, get_pdf_extractor
 from app.schemas import IngestResponse, NoteIngestRequest, PaperlessWebhookRequest
 from app.services.entities import (
     list_core_entities,
@@ -33,7 +33,6 @@ logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif"}
 ASYNC_FILE_THRESHOLD_BYTES = 2 * 1024 * 1024  # 2 MiB -> process in background thread
-MAX_PDF_OCR_PAGES = 12
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -130,7 +129,7 @@ def _extract_pdf_from_path(
         pdf_path,
         filename,
         progress_cb=progress_cb,
-        max_ocr_pages=MAX_PDF_OCR_PAGES,
+        max_ocr_pages=get_settings().max_pdf_ocr_pages,
     )
 
 
@@ -143,13 +142,13 @@ def _extract_file_from_path(
     """Return (extracted_text, used_vision_ocr, page_count)."""
     lower_name = filename.lower()
     if _is_image_file(filename, content_type):
-        llm = LLMClient()
-        if not llm.enabled:
-            raise ValueError("Vision OCR requires LLM_API_KEY to be configured.")
+        ocr_provider = get_ocr_provider()
+        if not ocr_provider.is_available():
+            raise ValueError(f"OCR backend '{ocr_provider.name}' is not configured.")
         if progress_cb:
-            progress_cb("ocr", {"message": "Reading photo with Vision OCR…"})
+            progress_cb("ocr", {"message": f"Reading photo with OCR ({ocr_provider.name})…"})
         mime = _guess_image_mime(filename, content_type)
-        text = llm.extract_text_from_media(file_path.read_bytes(), mime, filename=filename)
+        text = ocr_provider.extract_text(file_path.read_bytes(), mime, filename=filename)
         return text, True, None
 
     if lower_name.endswith(".pdf") or (content_type and "pdf" in content_type.lower()):

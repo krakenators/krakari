@@ -3,6 +3,7 @@
 	import { api } from '$lib/api/client';
 	import AIProviderSettingsCard from '$lib/components/AIProviderSettingsCard.svelte';
 	import ConnectorsSettingsCard from '$lib/components/ConnectorsSettingsCard.svelte';
+	import HouseholdProfileCard from '$lib/components/HouseholdProfileCard.svelte';
 	import NotificationSettingsCard from '$lib/components/NotificationSettingsCard.svelte';
 	import type { HouseholdConfig, MCPServerStatus } from '$lib/api/types';
 	import { appState } from '$lib/stores/user.svelte';
@@ -520,6 +521,9 @@
 				{/if}
 			</section>
 		{/if}
+
+		<!-- Household Profile & Custom AI Instructions -->
+		<HouseholdProfileCard />
 
 		<!-- BYO AI Provider & Capability-Driven Model Routing -->
 		<AIProviderSettingsCard />
