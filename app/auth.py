@@ -130,11 +130,6 @@ def get_user_context(
             )
         return _resolve_cloudflare_context(cf_token)
 
-    # Dual-path support: when Cloudflare Access is configured alongside proxy/dev_insecure,
-    # cryptographically verify any presented Cloudflare JWT (fail-closed if invalid).
-    if cf_token and settings.cloudflare_access_configured:
-        return _resolve_cloudflare_context(cf_token)
-
     if mode == "proxy":
         if request is not None and settings.auth_trusted_proxies.strip():
             client_host = request.client.host if request.client else None
