@@ -8,6 +8,8 @@ export type EntityType =
 	| 'policy'
 	| 'concept';
 
+export type UiAuthMode = 'local' | 'proxy' | 'builtin' | 'cloudflare';
+
 export interface AppConfig {
 	app_env: string;
 	household_name?: string;
@@ -17,7 +19,7 @@ export interface AppConfig {
 	is_admin?: boolean;
 	available_circles?: string[];
 	domain_policies?: Record<string, { default_visibility: string; allowed_circles: string[] }>;
-	auth_mode?: 'local' | 'proxy' | 'builtin';
+	auth_mode?: UiAuthMode;
 	needs_setup?: boolean;
 	logout_url?: string | null;
 	embedding_model: string;
@@ -29,7 +31,7 @@ export interface AppConfig {
 }
 
 export interface AuthStatus {
-	auth_mode: 'local' | 'proxy' | 'builtin';
+	auth_mode: UiAuthMode;
 	household_name: string;
 	needs_setup: boolean;
 	authenticated: boolean;

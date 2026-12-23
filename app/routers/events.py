@@ -222,7 +222,7 @@ def get_config(
     settings = get_settings()
     hcfg = get_household_config()
     storage = get_storage()
-    ui_auth_mode = user.auth_mode if user.auth_mode in ("proxy", "builtin") else "local"
+    ui_auth_mode = user.auth_mode if user.auth_mode in ("proxy", "builtin", "cloudflare") else "local"
     return ConfigResponse(
         app_env=settings.app_env,
         household_name=settings.household_name,

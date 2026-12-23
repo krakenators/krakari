@@ -29,6 +29,7 @@ import type {
 	QueueActivityResponse,
 	RecipeSummary,
 	ResolvedObjectLink,
+	UiAuthMode,
 	TaskChecklistItem,
 	TaskItem,
 	VisibilityScope
@@ -43,13 +44,13 @@ export interface StreamTurnCallbacks {
 }
 
 let activeUserResolver: () => string = () => 'Admin';
-let authModeResolver: () => 'local' | 'proxy' | 'builtin' = () => 'local';
+let authModeResolver: () => UiAuthMode = () => 'local';
 
 export function setActiveUserResolver(resolver: () => string): void {
 	activeUserResolver = resolver;
 }
 
-export function setAuthModeResolver(resolver: () => 'local' | 'proxy' | 'builtin'): void {
+export function setAuthModeResolver(resolver: () => UiAuthMode): void {
 	authModeResolver = resolver;
 }
 

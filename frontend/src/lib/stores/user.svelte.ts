@@ -1,5 +1,5 @@
 import { api, setActiveUserResolver, setAuthModeResolver } from '$lib/api/client';
-import type { AppConfig, ChatThread, EntityItem, QueueActivityItem } from '$lib/api/types';
+import type { AppConfig, ChatThread, EntityItem, QueueActivityItem, UiAuthMode } from '$lib/api/types';
 
 const USER_STORAGE_KEY = 'fb_active_user';
 const THEME_STORAGE_KEY = 'fb_theme';
@@ -11,7 +11,7 @@ class AppState {
 	isAdmin = $state<boolean>(false);
 	availableCircles = $state<string[]>(['household', 'parents', 'private']);
 	profiles = $state<string[]>([]);
-	authMode = $state<'local' | 'proxy' | 'builtin'>('local');
+	authMode = $state<UiAuthMode>('local');
 	authenticated = $state<boolean>(true);
 	needsSetup = $state<boolean>(false);
 	logoutUrl = $state<string | null>(null);
@@ -78,11 +78,9 @@ class AppState {
 			this.appEnv = cfg.app_env;
 			this.householdName = cfg.household_name || this.householdName;
 			this.authMode =
-				cfg.auth_mode === 'proxy'
-					? 'proxy'
-					: cfg.auth_mode === 'builtin'
-						? 'builtin'
-						: 'local';
+				cfg.auth_mode === 'proxy' || cfg.auth_mode === 'builtin' || cfg.auth_mode === 'cloudflare'
+					? cfg.auth_mode
+					: 'local';
 			this.authenticated = true;
 			this.needsSetup = false;
 			this.logoutUrl = cfg.logout_url || null;

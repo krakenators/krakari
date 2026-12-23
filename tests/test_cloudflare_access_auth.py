@@ -168,3 +168,27 @@ def test_strict_single_auth_mode_enforces_cloudflare_only_and_proxy_only(monkeyp
         assert lan_ctx.is_admin is True
     finally:
         get_settings.cache_clear()
+
+
+def test_config_and_auth_status_report_cloudflare_mode(monkeypatch):
+    from app.auth import UserContext
+    from app.routers.auth_routes import api_auth_status
+    from app.routers.events import get_config
+
+    monkeypatch.setenv("AUTH_MODE", "cloudflare")
+    monkeypatch.setenv("AUTH_LOGOUT_URL", "https://app.krakari.test/cdn-cgi/access/logout")
+    get_settings.cache_clear()
+    try:
+        status = api_auth_status(fb_session=None)
+        assert status["auth_mode"] == "cloudflare"
+        assert status["authenticated"] is True
+
+        user = UserContext(username="Alex", circles=["household", "admins"], is_admin=True, auth_mode="cloudflare")
+        with patch("app.routers.events.get_household_config", return_value={"circles": ["household"], "domain_policies": {}}):
+            with patch("app.routers.events.list_active_profile_names", return_value=["Alex", "Sam"]):
+                cfg = get_config(user=user)
+        assert cfg.auth_mode == "cloudflare"
+        assert cfg.current_user == "Alex"
+        assert cfg.logout_url == "https://app.krakari.test/cdn-cgi/access/logout"
+    finally:
+        get_settings.cache_clear()

@@ -307,7 +307,7 @@ class ConfigResponse(BaseModel):
     is_admin: bool = False
     available_circles: list[str] = Field(default_factory=lambda: ["household", "parents", "private"])
     domain_policies: dict[str, dict[str, Any]] = Field(default_factory=dict)
-    auth_mode: Literal["local", "proxy", "builtin"] = "local"
+    auth_mode: Literal["local", "proxy", "builtin", "cloudflare"] = "local"
     needs_setup: bool = False
     logout_url: str | None = None
     embedding_model: str
