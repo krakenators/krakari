@@ -8,16 +8,33 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 
+from pydantic import BaseModel
+
 from app.auth import UserContext, get_user_context
 from app.services.connectors import (
     build_authorize_url,
     complete_oauth_callback,
     disconnect_connector,
+    list_all_connectors_admin,
     list_user_connectors,
     test_connector,
+    update_connector_config,
 )
+from app.services.gmail_sync import sync_gmail_for_user
 
 router = APIRouter(prefix="/api/connectors", tags=["connectors"])
+admin_router = APIRouter(prefix="/api/admin/connectors", tags=["admin-connectors"])
+
+
+class ConnectorConfigPatch(BaseModel):
+    sync_enabled: bool | None = None
+    gmail_label: str | None = None
+    gmail_query: str | None = None
+    default_visibility: str | None = None
+    sync_attachments: bool | None = None
+    drop_promotions: bool | None = None
+    max_daily_ingests: int | None = None
+    poll_interval_minutes: int | None = None
 
 
 def _request_origin(request: Request) -> str:
@@ -94,10 +111,74 @@ def api_test_connector(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.patch("/{provider}/config")
+def api_update_connector_config(
+    provider: str,
+    payload: ConnectorConfigPatch,
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    try:
+        updated = update_connector_config(user.username, provider, payload.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "provider": provider.strip().lower(), "config": updated}
+
+
+@router.post("/{provider}/sync")
+def api_sync_connector_now(
+    provider: str,
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    pid = provider.strip().lower()
+    if pid != "google":
+        raise HTTPException(status_code=404, detail=f"Manual sync is not supported for '{provider}'.")
+    return sync_gmail_for_user(user.username, force=True)
+
+
 @router.delete("/{provider}")
 def api_disconnect_connector(
     provider: str,
     user: UserContext = Depends(get_user_context),
 ) -> dict[str, Any]:
     removed = disconnect_connector(user.username, provider)
+    return {"ok": True, "removed": removed}
+
+
+# ---------------------------------------------------------------------------
+# Admin-only metadata health views (NEVER returns tokens or email contents)
+# ---------------------------------------------------------------------------
+
+
+@admin_router.get("")
+def api_admin_list_connectors(
+    user: UserContext = Depends(get_user_context),
+) -> list[dict[str, Any]]:
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin circle required to view household connections.")
+    return list_all_connectors_admin()
+
+
+@admin_router.post("/{target_username}/{provider}/test")
+def api_admin_test_connector(
+    target_username: str,
+    provider: str,
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin circle required to test member connections.")
+    try:
+        return test_connector(target_username, provider)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@admin_router.delete("/{target_username}/{provider}")
+def api_admin_disconnect_connector(
+    target_username: str,
+    provider: str,
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin circle required to disconnect member connections.")
+    removed = disconnect_connector(target_username, provider)
     return {"ok": True, "removed": removed}

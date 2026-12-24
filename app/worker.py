@@ -297,6 +297,18 @@ def main() -> None:
                         )
                 except Exception:
                     logger.exception("Error while processing scheduled notifications")
+                try:
+                    from app.services.gmail_sync import process_due_connector_syncs
+
+                    sync_summary = process_due_connector_syncs()
+                    if sync_summary.get("synced") or sync_summary.get("errors"):
+                        logger.info(
+                            "Processed scheduled connector syncs (synced=%d, errors=%d)",
+                            sync_summary["synced"],
+                            sync_summary["errors"],
+                        )
+                except Exception:
+                    logger.exception("Error while processing scheduled connector syncs")
                 last_reclaim = now
 
             # Reap completed worker futures

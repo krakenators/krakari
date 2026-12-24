@@ -950,6 +950,9 @@ export const api = {
 			account_email: string | null;
 			account_name: string | null;
 			scopes: string[];
+			config?: Record<string, unknown>;
+			sync_cursor?: Record<string, unknown>;
+			expires_at?: string | null;
 			updated_at: string | null;
 		}>
 	> {
@@ -958,6 +961,28 @@ export const api = {
 
 	getConnectorAuthorizeUrl(provider: string): Promise<{ ok: boolean; provider: string; authorize_url: string }> {
 		return apiFetch(`/api/connectors/${encodeURIComponent(provider)}/connect`);
+	},
+
+	updateConnectorConfig(
+		provider: string,
+		patch: Record<string, unknown>
+	): Promise<{ ok: boolean; provider: string; config: Record<string, unknown> }> {
+		return apiFetch(`/api/connectors/${encodeURIComponent(provider)}/config`, {
+			method: 'PATCH',
+			body: JSON.stringify(patch)
+		});
+	},
+
+	syncConnectorNow(provider: string): Promise<{
+		ok: boolean;
+		initialized?: boolean;
+		reanchored?: boolean;
+		ingested?: number;
+		skipped?: number | string;
+		message?: string;
+		error?: string;
+	}> {
+		return apiFetch(`/api/connectors/${encodeURIComponent(provider)}/sync`, { method: 'POST' });
 	},
 
 	testConnector(provider: string): Promise<{
@@ -972,6 +997,47 @@ export const api = {
 
 	disconnectConnector(provider: string): Promise<{ ok: boolean; removed: boolean }> {
 		return apiFetch(`/api/connectors/${encodeURIComponent(provider)}`, { method: 'DELETE' });
+	},
+
+	listAdminConnectors(): Promise<
+		Array<{
+			username: string;
+			provider: string;
+			status: string;
+			connected: boolean;
+			account_email: string | null;
+			account_name: string | null;
+			scopes: string[];
+			config?: Record<string, unknown>;
+			sync_cursor?: Record<string, unknown>;
+			expires_at?: string | null;
+			updated_at: string | null;
+		}>
+	> {
+		return apiFetch('/api/admin/connectors');
+	},
+
+	testAdminConnector(
+		username: string,
+		provider: string
+	): Promise<{
+		ok: boolean;
+		account_email?: string;
+		calendar_summary?: string;
+		timezone?: string;
+		error?: string;
+	}> {
+		return apiFetch(
+			`/api/admin/connectors/${encodeURIComponent(username)}/${encodeURIComponent(provider)}/test`,
+			{ method: 'POST' }
+		);
+	},
+
+	disconnectAdminConnector(username: string, provider: string): Promise<{ ok: boolean; removed: boolean }> {
+		return apiFetch(
+			`/api/admin/connectors/${encodeURIComponent(username)}/${encodeURIComponent(provider)}`,
+			{ method: 'DELETE' }
+		);
 	},
 
 	// --- Kitchen Deals, Circulars & Deal-Driven Meal Planner (Phase 4B) ---

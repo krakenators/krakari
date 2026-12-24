@@ -363,6 +363,29 @@ def build_callback_url(provider: str, request_base_url: str | None = None) -> st
     return f"{base}/api/connectors/{provider}/callback"
 
 
+def default_connector_config(provider: str) -> dict[str, Any]:
+    pid = provider.strip().lower()
+    if pid == "google":
+        return {
+            "sync_enabled": False,
+            "gmail_label": "Krakari",
+            "gmail_query": "",
+            "default_visibility": "private",
+            "sync_attachments": True,
+            "drop_promotions": True,
+            "max_daily_ingests": 50,
+            "poll_interval_minutes": 15,
+        }
+    return {"sync_enabled": False, "default_visibility": "private", "poll_interval_minutes": 15}
+
+
+def _merge_config(provider: str, saved: Any) -> dict[str, Any]:
+    merged = default_connector_config(provider)
+    if isinstance(saved, dict):
+        merged.update(saved)
+    return merged
+
+
 def list_user_connectors(username: str, request_base_url: str | None = None) -> list[dict[str, Any]]:
     """Return all registered connector providers along with `username`'s connection status."""
     rows_by_provider: dict[str, dict[str, Any]] = {}
@@ -371,7 +394,7 @@ def list_user_connectors(username: str, request_base_url: str | None = None) -> 
             rows = conn.execute(
                 """
                 SELECT provider, status, account_email, account_name, scopes,
-                       expires_at, updated_at
+                       config, sync_cursor, expires_at, updated_at
                 FROM user_connectors
                 WHERE lower(username) = lower(%s)
                 """,
@@ -398,6 +421,13 @@ def list_user_connectors(username: str, request_base_url: str | None = None) -> 
                 "account_email": row.get("account_email") if row else None,
                 "account_name": row.get("account_name") if row else None,
                 "scopes": list(row.get("scopes") or []) if row else [],
+                "config": _merge_config(pid, row.get("config") if row else None),
+                "sync_cursor": dict(row.get("sync_cursor") or {}) if row else {},
+                "expires_at": (
+                    row["expires_at"].isoformat()
+                    if row and isinstance(row.get("expires_at"), datetime)
+                    else None
+                ),
                 "updated_at": (
                     row["updated_at"].isoformat()
                     if row and isinstance(row.get("updated_at"), datetime)
@@ -406,6 +436,111 @@ def list_user_connectors(username: str, request_base_url: str | None = None) -> 
             }
         )
     return results
+
+
+def list_all_connectors_admin() -> list[dict[str, Any]]:
+    """Return metadata-only connector health rows across all household members.
+
+    Security guarantee: NEVER selects or returns `encrypted_tokens`, OAuth tokens,
+    or private email/calendar contents.
+    """
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT username, provider, status, account_email, account_name,
+                   scopes, config, sync_cursor, expires_at, updated_at
+            FROM user_connectors
+            ORDER BY lower(username) ASC, provider ASC
+            """
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        pid = str(r["provider"]).lower()
+        out.append(
+            {
+                "username": r["username"],
+                "provider": pid,
+                "status": r["status"],
+                "connected": r["status"] == "connected",
+                "account_email": r.get("account_email"),
+                "account_name": r.get("account_name"),
+                "scopes": list(r.get("scopes") or []),
+                "config": _merge_config(pid, r.get("config")),
+                "sync_cursor": dict(r.get("sync_cursor") or {}),
+                "expires_at": (
+                    r["expires_at"].isoformat()
+                    if isinstance(r.get("expires_at"), datetime)
+                    else None
+                ),
+                "updated_at": (
+                    r["updated_at"].isoformat()
+                    if isinstance(r.get("updated_at"), datetime)
+                    else None
+                ),
+            }
+        )
+    return out
+
+
+def update_connector_config(username: str, provider: str, patch: dict[str, Any]) -> dict[str, Any]:
+    """Update non-secret sync policy metadata (`config` JSONB) for `username`'s connector."""
+    pid = provider.strip().lower()
+    row = _load_connector_row(username, pid)
+    if not row:
+        raise ValueError(f"Connector '{pid}' is not connected for this user.")
+
+    allowed_keys = {
+        "sync_enabled",
+        "gmail_label",
+        "gmail_query",
+        "default_visibility",
+        "sync_attachments",
+        "drop_promotions",
+        "max_daily_ingests",
+        "poll_interval_minutes",
+    }
+    current = _merge_config(pid, row.get("config"))
+    for k, v in patch.items():
+        if k not in allowed_keys or v is None:
+            continue
+        if k in ("sync_enabled", "sync_attachments", "drop_promotions"):
+            current[k] = bool(v)
+        elif k == "max_daily_ingests":
+            current[k] = max(1, min(500, int(v)))
+        elif k == "poll_interval_minutes":
+            current[k] = max(5, min(1440, int(v)))
+        elif k == "default_visibility":
+            vis = str(v).strip().lower()
+            current[k] = vis if vis in ("private", "household", "parents") else "private"
+        else:
+            current[k] = str(v).strip()[:160]
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE user_connectors
+            SET config = %s::jsonb, updated_at = now()
+            WHERE id = %s::uuid
+            """,
+            (json.dumps(current), str(row["id"])),
+        )
+        conn.commit()
+    return current
+
+
+def update_connector_sync_cursor(username: str, provider: str, cursor: dict[str, Any]) -> None:
+    """Persist incremental sync cursor metadata (`sync_cursor` JSONB)."""
+    pid = provider.strip().lower()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE user_connectors
+            SET sync_cursor = %s::jsonb, updated_at = now()
+            WHERE lower(username) = lower(%s) AND provider = %s
+            """,
+            (json.dumps(cursor), username, pid),
+        )
+        conn.commit()
 
 
 def build_authorize_url(
@@ -528,7 +663,7 @@ def _load_connector_row(username: str, provider: str) -> dict[str, Any] | None:
             row = conn.execute(
                 """
                 SELECT id, username, provider, status, account_email, account_name,
-                       scopes, encrypted_tokens, expires_at
+                       scopes, encrypted_tokens, config, sync_cursor, expires_at
                 FROM user_connectors
                 WHERE lower(username) = lower(%s) AND provider = %s
                 """,

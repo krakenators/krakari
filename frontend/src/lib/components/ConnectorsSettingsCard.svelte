@@ -1,9 +1,30 @@
 <script lang="ts">
 	import { browser } from '$app/environment';
 	import { page } from '$app/state';
-	import { Check, ExternalLink, Link2, Loader2, RefreshCw, Unplug } from 'lucide-svelte';
+	import {
+		Check,
+		ExternalLink,
+		Link2,
+		Loader2,
+		RefreshCw,
+		Save,
+		ShieldCheck,
+		SlidersHorizontal,
+		Unplug
+	} from 'lucide-svelte';
 	import { api } from '$lib/api/client';
 	import { appState } from '$lib/stores/user.svelte';
+
+	interface ConnectorConfig {
+		sync_enabled?: boolean;
+		gmail_label?: string;
+		gmail_query?: string;
+		default_visibility?: string;
+		sync_attachments?: boolean;
+		drop_promotions?: boolean;
+		max_daily_ingests?: number;
+		poll_interval_minutes?: number;
+	}
 
 	interface ConnectorItem {
 		provider: string;
@@ -17,12 +38,24 @@
 		account_email: string | null;
 		account_name: string | null;
 		scopes: string[];
+		config?: ConnectorConfig;
+		sync_cursor?: {
+			history_id?: string;
+			last_synced_at?: string;
+			last_ingested_count?: number;
+			last_skipped_count?: number;
+			daily_ingest_count?: number;
+			last_error?: string | null;
+		};
+		expires_at?: string | null;
 		updated_at: string | null;
 	}
 
 	let connectors = $state<ConnectorItem[]>([]);
 	let loading = $state(true);
 	let busyProvider = $state<string | null>(null);
+	let expandedPolicy = $state<string | null>(null);
+	let policyDrafts = $state<Record<string, ConnectorConfig>>({});
 	let toast = $state<string | null>(null);
 	let errorMsg = $state<string | null>(null);
 
@@ -30,13 +63,28 @@
 		toast = msg;
 		setTimeout(() => {
 			if (toast === msg) toast = null;
-		}, 4000);
+		}, 4500);
 	}
 
 	async function loadConnectors() {
 		loading = true;
 		try {
-			connectors = await api.listConnectors();
+			const data = await api.listConnectors();
+			connectors = data;
+			const nextDrafts: Record<string, ConnectorConfig> = {};
+			for (const c of data) {
+				nextDrafts[c.provider] = {
+					sync_enabled: Boolean(c.config?.sync_enabled),
+					gmail_label: String(c.config?.gmail_label ?? 'Krakari'),
+					gmail_query: String(c.config?.gmail_query ?? ''),
+					default_visibility: String(c.config?.default_visibility ?? 'private'),
+					sync_attachments: c.config?.sync_attachments !== false,
+					drop_promotions: c.config?.drop_promotions !== false,
+					max_daily_ingests: Number(c.config?.max_daily_ingests ?? 50),
+					poll_interval_minutes: Number(c.config?.poll_interval_minutes ?? 15)
+				};
+			}
+			policyDrafts = nextDrafts;
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'Failed to load connectors';
 		} finally {
@@ -61,8 +109,7 @@
 		} else if (status === 'error') {
 			errorMsg = `Could not connect ${provider}: ${detail || 'OAuth error'}`;
 		}
-		const cleanUrl = `${window.location.pathname}`;
-		window.history.replaceState({}, '', cleanUrl);
+		window.history.replaceState({}, '', `${window.location.pathname}`);
 	});
 
 	async function handleConnect(provider: string) {
@@ -70,9 +117,7 @@
 		errorMsg = null;
 		try {
 			const res = await api.getConnectorAuthorizeUrl(provider);
-			if (res.authorize_url) {
-				window.location.href = res.authorize_url;
-			}
+			if (res.authorize_url) window.location.href = res.authorize_url;
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'Unable to start connection';
 			busyProvider = null;
@@ -96,6 +141,42 @@
 		}
 	}
 
+	async function handleSavePolicy(provider: string) {
+		const draft = policyDrafts[provider];
+		if (!draft) return;
+		busyProvider = provider;
+		errorMsg = null;
+		try {
+			await api.updateConnectorConfig(provider, { ...draft });
+			flash(`Saved ${provider} sync policy`);
+			await loadConnectors();
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to save sync policy';
+		} finally {
+			busyProvider = null;
+		}
+	}
+
+	async function handleSyncNow(provider: string) {
+		busyProvider = provider;
+		errorMsg = null;
+		try {
+			const res = await api.syncConnectorNow(provider);
+			if (!res.ok) {
+				errorMsg = res.error || 'Sync failed';
+			} else if (res.initialized) {
+				flash('Cursor initialized — future matching emails will sync cleanly.');
+			} else {
+				flash(`Sync done: ${res.ingested ?? 0} ingested, ${res.skipped ?? 0} filtered`);
+			}
+			await loadConnectors();
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Sync failed';
+		} finally {
+			busyProvider = null;
+		}
+	}
+
 	async function handleDisconnect(provider: string) {
 		busyProvider = provider;
 		errorMsg = null;
@@ -109,6 +190,21 @@
 			busyProvider = null;
 		}
 	}
+
+	function wizardStep(conn: ConnectorItem): 1 | 2 | 3 {
+		if (!conn.connected) return 1;
+		if (!conn.config?.sync_enabled) return 2;
+		return 3;
+	}
+
+	function fmtTime(iso?: string | null): string {
+		if (!iso) return 'Never';
+		try {
+			return new Date(iso).toLocaleString();
+		} catch {
+			return iso;
+		}
+	}
 </script>
 
 <section class="rounded-2xl border border-stone-200/80 bg-white p-5 shadow-2xs dark:border-stone-800 dark:bg-[#1c1c1a]">
@@ -117,11 +213,11 @@
 			<div class="flex items-center gap-2">
 				<Link2 class="h-4 w-4 text-amber-600 dark:text-amber-400" />
 				<h2 class="text-sm font-semibold text-stone-900 dark:text-stone-100">
-					Connected Accounts (Connectors)
+					Connected Accounts (3-State Setup)
 				</h2>
 			</div>
 			<p class="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
-				1-click OAuth connections scoped strictly to <span class="font-medium text-stone-700 dark:text-stone-200">{appState.currentUser}</span> — no passwords or secrets to copy-paste.
+				1-click OAuth connections scoped strictly to <span class="font-medium text-stone-700 dark:text-stone-200">{appState.currentUser}</span> — encrypted at rest and protected by the Phase 5B PII Shield.
 			</p>
 		</div>
 		{#if toast}
@@ -139,11 +235,28 @@
 	{/if}
 
 	{#if loading}
-		<div class="h-20 animate-pulse rounded-xl bg-stone-100 dark:bg-stone-900"></div>
+		<div class="h-24 animate-pulse rounded-xl bg-stone-100 dark:bg-stone-900"></div>
 	{:else}
 		<div class="space-y-3">
 			{#each connectors as conn (conn.provider)}
+				{@const step = wizardStep(conn)}
+				{@const draft = policyDrafts[conn.provider]}
 				<div class="rounded-xl border border-stone-200/80 bg-stone-50/70 p-3.5 dark:border-stone-800 dark:bg-stone-900/50">
+					<!-- 3-State Stepper Indicator -->
+					<div class="mb-3 flex flex-wrap items-center gap-2 text-[10px] font-semibold uppercase tracking-wide">
+						<span class="rounded-full px-2 py-0.5 {step >= 1 ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-300' : 'bg-stone-200 text-stone-500'}">
+							1. Connect
+						</span>
+						<span class="text-stone-300 dark:text-stone-700">→</span>
+						<span class="rounded-full px-2 py-0.5 {step >= 2 ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-300' : 'bg-stone-200 text-stone-500 dark:bg-stone-800'}">
+							2. Scoped Policy
+						</span>
+						<span class="text-stone-300 dark:text-stone-700">→</span>
+						<span class="rounded-full px-2 py-0.5 {step === 3 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300' : 'bg-stone-200 text-stone-500 dark:bg-stone-800'}">
+							3. Active &amp; Healthy
+						</span>
+					</div>
+
 					<div class="flex flex-wrap items-center justify-between gap-3">
 						<div class="min-w-0 flex-1 space-y-1">
 							<div class="flex flex-wrap items-center gap-2">
@@ -165,17 +278,37 @@
 									</span>
 								{/if}
 							</div>
-							<p class="text-xs text-stone-500 dark:text-stone-400">
-								{conn.description}
-							</p>
+							<p class="text-xs text-stone-500 dark:text-stone-400">{conn.description}</p>
+							{#if conn.connected && conn.sync_cursor?.last_synced_at}
+								<p class="text-[11px] text-stone-500 dark:text-stone-400">
+									Last sync: <span class="font-medium text-stone-700 dark:text-stone-300">{fmtTime(conn.sync_cursor.last_synced_at)}</span>
+									· Today: {conn.sync_cursor.daily_ingest_count ?? 0}/{conn.config?.max_daily_ingests ?? 50}
+									{#if conn.sync_cursor.history_id}
+										· Cursor: <code class="font-mono">{conn.sync_cursor.history_id}</code>
+									{/if}
+								</p>
+							{/if}
+							{#if conn.sync_cursor?.last_error}
+								<p class="text-[11px] text-amber-700 dark:text-amber-400">
+									Note: {conn.sync_cursor.last_error}
+								</p>
+							{/if}
 						</div>
 
-						<div class="flex items-center gap-1.5">
+						<div class="flex flex-wrap items-center gap-1.5">
 							{#if conn.connected}
 								<button
 									type="button"
+									onclick={() => (expandedPolicy = expandedPolicy === conn.provider ? null : conn.provider)}
+									class="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 transition hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:bg-stone-800"
+								>
+									<SlidersHorizontal class="h-3.5 w-3.5" />
+									<span>Policy</span>
+								</button>
+								<button
+									type="button"
 									disabled={busyProvider === conn.provider}
-									onclick={() => handleTest(conn.provider)}
+									onclick={() => handleSyncNow(conn.provider)}
 									class="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 transition hover:bg-stone-100 disabled:opacity-60 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:bg-stone-800"
 								>
 									{#if busyProvider === conn.provider}
@@ -183,6 +316,15 @@
 									{:else}
 										<RefreshCw class="h-3.5 w-3.5" />
 									{/if}
+									<span>Sync Now</span>
+								</button>
+								<button
+									type="button"
+									disabled={busyProvider === conn.provider}
+									onclick={() => handleTest(conn.provider)}
+									class="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 transition hover:bg-stone-100 disabled:opacity-60 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:bg-stone-800"
+								>
+									<ShieldCheck class="h-3.5 w-3.5" />
 									<span>Test</span>
 								</button>
 								<button
@@ -211,6 +353,70 @@
 							{/if}
 						</div>
 					</div>
+
+					{#if conn.connected && expandedPolicy === conn.provider && draft}
+						<div class="mt-3 grid gap-3 border-t border-stone-200/80 pt-3 sm:grid-cols-2 dark:border-stone-800">
+							<label class="flex items-center gap-2 text-xs font-medium text-stone-800 sm:col-span-2 dark:text-stone-200">
+								<input type="checkbox" bind:checked={draft.sync_enabled} class="rounded border-stone-300 text-amber-600" />
+								<span>Enable automated read-only Gmail sync (incremental History ID + PII Shield)</span>
+							</label>
+							<label class="block space-y-1">
+								<span class="text-[11px] font-medium text-stone-600 dark:text-stone-400">Opt-in Gmail Label</span>
+								<input
+									type="text"
+									bind:value={draft.gmail_label}
+									placeholder="Krakari"
+									class="w-full rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs dark:border-stone-700 dark:bg-stone-950 dark:text-stone-100"
+								/>
+							</label>
+							<label class="block space-y-1">
+								<span class="text-[11px] font-medium text-stone-600 dark:text-stone-400">Default Visibility</span>
+								<select
+									bind:value={draft.default_visibility}
+									class="w-full rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs dark:border-stone-700 dark:bg-stone-950 dark:text-stone-100"
+								>
+									<option value="private">Private (only me)</option>
+									<option value="parents">Parents</option>
+									<option value="household">Household</option>
+								</select>
+							</label>
+							<label class="block space-y-1">
+								<span class="text-[11px] font-medium text-stone-600 dark:text-stone-400">Max Daily Ingests (Cost Cap)</span>
+								<input
+									type="number"
+									min="1"
+									max="500"
+									bind:value={draft.max_daily_ingests}
+									class="w-full rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs dark:border-stone-700 dark:bg-stone-950 dark:text-stone-100"
+								/>
+							</label>
+							<label class="block space-y-1">
+								<span class="text-[11px] font-medium text-stone-600 dark:text-stone-400">Poll Interval (minutes)</span>
+								<input
+									type="number"
+									min="5"
+									max="1440"
+									bind:value={draft.poll_interval_minutes}
+									class="w-full rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs dark:border-stone-700 dark:bg-stone-950 dark:text-stone-100"
+								/>
+							</label>
+							<label class="flex items-center gap-2 text-xs text-stone-700 dark:text-stone-300">
+								<input type="checkbox" bind:checked={draft.drop_promotions} class="rounded border-stone-300 text-amber-600" />
+								<span>Drop newsletters, OTP codes &amp; promotions (0 tokens)</span>
+							</label>
+							<div class="flex justify-end">
+								<button
+									type="button"
+									disabled={busyProvider === conn.provider}
+									onclick={() => handleSavePolicy(conn.provider)}
+									class="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-700 disabled:opacity-60"
+								>
+									<Save class="h-3.5 w-3.5" />
+									<span>Save Policy</span>
+								</button>
+							</div>
+						</div>
+					{/if}
 
 					{#if !conn.configured}
 						<div class="mt-2.5 rounded-lg border border-amber-200/70 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-950 dark:border-amber-500/25 dark:bg-amber-950/20 dark:text-amber-200">
