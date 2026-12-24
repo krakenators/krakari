@@ -12,6 +12,7 @@ from openai import OpenAI
 from app.config import get_settings
 from app.observability import extract_usage_tokens, record_llm_call
 from app.schemas import ExtractionResult
+from app.services.pii_shield import redact_openai_messages
 
 logger = logging.getLogger(__name__)
 
@@ -661,8 +662,23 @@ class LLMClient:
     def _create_completion(self, operation: str, **kwargs: Any) -> Any:
         assert self._client is not None
         start = time.perf_counter()
+        call_kwargs = dict(kwargs)
+        base_url = str(getattr(self._client, "base_url", "") or "")
+        # Fail-closed Stage 1 PII tokenization before any outbound LLM call
+        token_map = None
+        if "messages" in call_kwargs:
+            safe_messages, token_map = redact_openai_messages(
+                call_kwargs["messages"],
+                base_url=base_url,
+            )
+            call_kwargs["messages"] = safe_messages
         try:
-            completion = self._client.chat.completions.create(**kwargs)
+            completion = self._client.chat.completions.create(**call_kwargs)
+            if token_map is not None and token_map.has_tokens:
+                for choice in getattr(completion, "choices", None) or []:
+                    msg = getattr(choice, "message", None)
+                    if msg is not None and isinstance(getattr(msg, "content", None), str):
+                        msg.content = token_map.rehydrate(msg.content)
             elapsed = time.perf_counter() - start
             in_tok, out_tok, reason_tok = extract_usage_tokens(getattr(completion, "usage", None))
             model_used = getattr(completion, "model", None) or kwargs.get("model") or self.model
@@ -692,6 +708,15 @@ class LLMClient:
         call_kwargs = dict(kwargs)
         call_kwargs["stream"] = True
         call_kwargs.setdefault("stream_options", {"include_usage": True})
+        base_url = str(getattr(self._client, "base_url", "") or "")
+        # Fail-closed Stage 1 PII tokenization before any outbound streaming LLM call
+        token_map = None
+        if "messages" in call_kwargs:
+            safe_messages, token_map = redact_openai_messages(
+                call_kwargs["messages"],
+                base_url=base_url,
+            )
+            call_kwargs["messages"] = safe_messages
         try:
             stream = self._client.chat.completions.create(**call_kwargs)
         except Exception as exc:
@@ -725,6 +750,11 @@ class LLMClient:
                     in_tok = max(in_tok, c_in)
                     out_tok = max(out_tok, c_out)
                     reason_tok = max(reason_tok, c_reason)
+                if token_map is not None and token_map.has_tokens:
+                    for choice in getattr(chunk, "choices", None) or []:
+                        delta = getattr(choice, "delta", None)
+                        if delta is not None and isinstance(getattr(delta, "content", None), str):
+                            delta.content = token_map.rehydrate(delta.content)
                 yield chunk
         except Exception:
             status = "error"

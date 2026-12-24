@@ -168,7 +168,7 @@
 	const mobileCoreTabs = [
 		{ href: '/', label: 'Today', icon: Sparkles },
 		{ href: '/tasks', label: 'Tasks', icon: CheckSquare },
-		{ href: '/tasks?tab=lists', label: 'Lists', icon: ShoppingCart },
+		{ href: '/lists', label: 'Lists', icon: ShoppingCart },
 		{ href: '/vault', label: 'Vault', icon: Layers },
 		{ href: '/kitchen', label: 'Kitchen', icon: UtensilsCrossed }
 	];
@@ -176,7 +176,7 @@
 	function isMobileTabActive(href: string): boolean {
 		const tabParam = page.url.searchParams.get('tab');
 		if (href === '/') return activePath === '/' || activePath.startsWith('/chat/');
-		if (href === '/tasks?tab=lists') return activePath === '/tasks' && tabParam === 'lists';
+		if (href === '/lists') return activePath.startsWith('/lists') || (activePath === '/tasks' && tabParam === 'lists');
 		if (href === '/tasks') return activePath === '/tasks' && tabParam !== 'lists';
 		if (href === '/vault') {
 			return (

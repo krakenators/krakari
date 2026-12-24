@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
 		Calendar,
@@ -26,8 +27,10 @@
 
 	$effect(() => {
 		const tabParam = page.url.searchParams.get('tab');
-		if (tabParam === 'lists') mainTab = 'lists';
-		else mainTab = 'tasks';
+		if (tabParam === 'lists') {
+			goto('/lists', { replaceState: true });
+		}
+		mainTab = 'tasks';
 	});
 
 	let tasks = $state<TaskItem[]>([]);

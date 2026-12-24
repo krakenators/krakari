@@ -88,6 +88,13 @@ class Settings(BaseSettings):
     guardrails_mode: str = "log_only"  # log_only | enforce
     guardrails_backend: str = "builtin"  # builtin | llm_guard
 
+    # Phase 5B Privacy Shield — Deterministic Stage 1 PII Redaction & Reversible Tokenization
+    pii_shield_enabled: bool = True
+    pii_privacy_policy: str = "tokenized_cloud"  # direct_cloud | tokenized_cloud | local_only
+    pii_vault_key: str = ""  # Optional dedicated key (OpenBao secret/family-rag/pii); falls back to APP_ENCRYPTION_KEY
+    pii_hmac_key: str = ""  # Optional dedicated HMAC key for deterministic placeholder reuse
+    pii_token_ttl_days: int = 30
+
     # Optional JSON override for LLM pricing per 1M tokens: {"gemini-3.5-flash": [1.5, 9.0]}
     llm_pricing_json: str = ""
 
