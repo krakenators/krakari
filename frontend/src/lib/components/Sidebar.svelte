@@ -90,14 +90,14 @@
 	const coreNav = [
 		{ href: '/', label: 'Today & Ask', icon: Sparkles },
 		{ href: '/tasks', label: 'Tasks', icon: CheckSquare },
-		{ href: '/tasks?tab=lists', label: 'Lists', icon: ShoppingCart },
+		{ href: '/lists', label: 'Lists', icon: ShoppingCart },
 		{ href: '/vault', label: 'Vault & Contexts', icon: Layers },
 		{ href: '/kitchen', label: 'Kitchen', icon: UtensilsCrossed }
 	];
 
 	function isNavActive(href: string): boolean {
 		if (href === '/') return activePath === '/';
-		if (href === '/tasks?tab=lists') return activePath === '/tasks' && activeTabParam === 'lists';
+		if (href === '/lists') return activePath.startsWith('/lists') || (activePath === '/tasks' && activeTabParam === 'lists');
 		if (href === '/tasks') return activePath === '/tasks' && activeTabParam !== 'lists';
 		if (href === '/vault') {
 			return (
