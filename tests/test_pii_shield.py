@@ -149,3 +149,137 @@ def test_fail_closed_when_redaction_raises(monkeypatch):
         assert called is False
     finally:
         get_settings.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "label,value",
+    [
+        # Visa (16 digits: continuous, dashed, spaced)
+        ("visa_continuous", "4111111111111111"),
+        ("visa_dashed", "4111-1111-1111-1111"),
+        ("visa_spaced", "4111 1111 1111 1111"),
+        ("visa_alt", "4000-0000-0000-0002"),
+        # Amex (15 digits)
+        ("amex_continuous", "378282246310005"),
+        ("amex_dashed", "3782-822463-10005"),
+        ("amex_spaced", "3782 822463 10005"),
+        ("amex_alt", "3714-496353-98431"),
+        # Mastercard (16 digits)
+        ("mc_dashed", "5555-5555-5555-4444"),
+        ("mc_spaced", "5105 1051 0510 5100"),
+        # Discover (16 digits)
+        ("discover_dashed", "6011-1111-1111-1117"),
+        ("discover_continuous", "6011000990139424"),
+    ],
+)
+def test_redacts_realistic_payment_card_formats(label: str, value: str):
+    text = f"Payment method used for invoice ({label}): {value}. Thank you!"
+    redacted, tmap = redact_text(text)
+    assert value not in redacted
+    assert "[CARD_1]" in redacted
+    assert tmap.rehydrate(redacted) == text
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "GB82 WEST 1234 5698 7654 32",
+        "DE89 3704 0044 0532 0130 00",
+        "FR76 3000 6000 0112 3456 7890 189",
+        "NL91 ABNA 0417 1643 00",
+        "ES91 2100 0418 4502 0005 1332",
+    ],
+)
+def test_redacts_international_valid_ibans(value: str):
+    text = f"International wire instructions: IBAN {value}."
+    redacted, tmap = redact_text(text)
+    assert value not in redacted
+    assert "[IBAN_1]" in redacted
+    assert tmap.rehydrate(redacted) == text
+
+
+@pytest.mark.parametrize(
+    "text,expected_token",
+    [
+        ("Primary SSN: 123-45-6789", "[SSN_1]"),
+        ("Social Security Number 123456789", "[SSN_1]"),
+        ("SSN# 123 45 6789", "[SSN_1]"),
+        ("Employer EIN: 12-3456789", "[EIN_1]"),
+        ("FEIN 98-7654321", "[EIN_1]"),
+        ("Tax ID #: 45-6789012", "[EIN_1]"),
+        ("Routing number: 021000021", "[ROUTING_1]"),
+        ("ABA: 011000015", "[ROUTING_1]"),
+        ("RTN# 026009593", "[ROUTING_1]"),
+        ("Checking account: 000123456789", "[ACCT_1]"),
+        ("Savings Account No.: 9876543210", "[ACCT_1]"),
+        ("Acct # 4455667788", "[ACCT_1]"),
+    ],
+)
+def test_redacts_contextual_financial_and_tax_identifiers(text: str, expected_token: str):
+    redacted, tmap = redact_text(text)
+    assert expected_token in redacted
+    assert tmap.has_tokens
+    assert tmap.rehydrate(redacted) == text
+
+
+@pytest.mark.parametrize(
+    "benign_text",
+    [
+        # Invalid SSN area/group/serial numbers
+        "Code 000-12-3456 and 666-12-3456 and 900-12-3456 are never real SSNs.",
+        "Placeholder 123-00-6789 and 123-45-0000 are invalid.",
+        # Invalid Luhn card numbers
+        "Bad card 4111-1111-1111-1112 and 3782-822463-10006.",
+        # Invalid ABA routing checksums
+        "Routing: 123456789 is invalid.",
+        # Invalid IBAN mod-97
+        "IBAN GB82 WEST 1234 5698 7654 33 is invalid.",
+        # Normal household receipts, dates, phones, prices, UPCs, order IDs, tracking numbers
+        "Safeway receipt 2026-12-24: Whole White Mushrooms $1.99, Sweet Potatoes $0.99/lb. Total $42.18.",
+        "Call Dr. Ortiz at (703) 555-0194 or 703-555-0194 ext. 102.",
+        "UPS tracking 1Z999AA10123456784, Amazon order 114-2938475-1928374.",
+        "UPC 041196910759, Costco item #1648291, furnace filter 20x25x4.",
+        "All zeros 0000-0000-0000-0000 should not trigger card redaction.",
+    ],
+)
+def test_zero_false_positives_on_realistic_benign_household_text(benign_text: str):
+    redacted, tmap = redact_text(benign_text)
+    assert redacted == benign_text
+    assert not tmap.has_tokens
+
+
+def test_realistic_multi_entity_household_email_redaction_and_rehydration():
+    email_body = (
+        "Subject: Closing Disclosure & Wire Instructions\n"
+        "From: escrow@example-title.test\n\n"
+        "Please verify your details below before we finalize closing:\n"
+        "- Primary Borrower SSN: 234-56-7890 (repeat check: 234-56-7890)\n"
+        "- Co-Borrower SSN: 345-67-8901\n"
+        "- Title Company EIN: 54-1234567\n"
+        "- Wire Routing: 021000021\n"
+        "- Escrow Account #: 778899001122\n"
+        "- Earnest Deposit Card: 3782 822463 10005\n"
+        "Total due at closing: $4,250.00 on 2027-01-15.\n"
+    )
+    redacted, tmap = redact_text(email_body, domain="finance")
+
+    for secret in [
+        "234-56-7890",
+        "345-67-8901",
+        "54-1234567",
+        "021000021",
+        "778899001122",
+        "3782 822463 10005",
+    ]:
+        assert secret not in redacted
+
+    assert redacted.count("[SSN_1]") == 2
+    assert "[SSN_2]" in redacted
+    assert "[EIN_1]" in redacted
+    assert "[ROUTING_1]" in redacted
+    assert "[ACCT_1]" in redacted
+    assert "[CARD_1]" in redacted
+    # Benign business facts preserved intact for the LLM
+    assert "$4,250.00" in redacted
+    assert "2027-01-15" in redacted
+    assert tmap.rehydrate(redacted) == email_body
