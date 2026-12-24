@@ -100,6 +100,7 @@ for domain_router in (
     links_router.router,
     mcp_router.router,
     connectors_router.router,
+    connectors_router.admin_router,
     ai_config_router.router,
     notifications_router.router,
 ):

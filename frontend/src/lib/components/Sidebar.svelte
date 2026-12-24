@@ -9,6 +9,7 @@
 		Pencil,
 		Plus,
 		Settings,
+		Shield,
 		ShoppingCart,
 		Sparkles,
 		Trash2,
@@ -279,7 +280,19 @@
 	</div>
 
 	<!-- Pinned Settings Footer -->
-	<div class="border-t border-stone-200/80 p-2 dark:border-stone-800">
+	<div class="space-y-1 border-t border-stone-200/80 p-2 dark:border-stone-800">
+		{#if appState.isAdmin}
+			<a
+				href="/admin"
+				onclick={closeIfMobile}
+				class="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition {activePath.startsWith('/admin')
+					? 'bg-stone-200/90 text-stone-950 dark:bg-stone-800 dark:text-stone-50'
+					: 'text-stone-600 hover:bg-stone-200/50 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800/60 dark:hover:text-stone-100'}"
+			>
+				<Shield class="h-4 w-4 shrink-0" />
+				<span>Admin Portal</span>
+			</a>
+		{/if}
 		<a
 			href="/settings"
 			onclick={closeIfMobile}
@@ -288,7 +301,7 @@
 				: 'text-stone-600 hover:bg-stone-200/50 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800/60 dark:hover:text-stone-100'}"
 		>
 			<Settings class="h-4 w-4 shrink-0" />
-			<span>Household &amp; Settings</span>
+			<span>User Settings</span>
 		</a>
 	</div>
 </aside>
