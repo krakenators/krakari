@@ -289,6 +289,7 @@ def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
         classification = classify_capture_input(
             explicit_domain=explicit_domain,
             category=category,
+            visibility=visibility,
             title=title,
             caption=caption,
             text=clean_text,
