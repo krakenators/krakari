@@ -6,6 +6,7 @@
 		Check,
 		ChevronLeft,
 		ChevronRight,
+		Compass,
 		FileText,
 		FolderOpen,
 		Loader2,
@@ -455,7 +456,13 @@
 			await onSubmit(payload);
 			text = '';
 			clearAttachment();
-			pills = pills.filter((p) => p.kind !== 'date' && p.kind !== 'verbatim' && p.kind !== 'private');
+			pills = pills.filter(
+				(p) =>
+					p.kind !== 'date' &&
+					p.kind !== 'verbatim' &&
+					p.kind !== 'private' &&
+					p.kind !== 'destination'
+			);
 			if (textareaEl) textareaEl.style.height = 'auto';
 		} finally {
 			submitting = false;
@@ -487,6 +494,10 @@
 				return SlidersHorizontal;
 			case 'date':
 				return Calendar;
+			case 'destination':
+				return Compass;
+			default:
+				return Sparkles;
 		}
 	}
 </script>
@@ -876,7 +887,9 @@
 			onkeydown={handleKeydown}
 			onpaste={handlePaste}
 			placeholder={mode === 'ask' ? placeholderAsk : placeholderNote}
-			class="max-h-40 w-full resize-none bg-transparent px-2.5 py-1.5 text-[15px] leading-relaxed text-stone-900 placeholder:text-stone-400 focus:outline-none dark:text-stone-100 dark:placeholder:text-stone-500"
+			class="max-h-40 w-full resize-none bg-transparent px-2.5 py-1.5 text-[15px] leading-relaxed text-stone-900 placeholder:text-stone-400 focus:outline-none dark:text-stone-100 dark:placeholder:text-stone-500 {text
+				? 'overflow-y-auto'
+				: 'overflow-hidden'}"
 		></textarea>
 
 		<!-- Bottom Controls Row: '+' Options | Direct Attach File & Photo | Optional Mode | Mic | Send -->
