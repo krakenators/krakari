@@ -231,3 +231,55 @@ def test_prepare_circular_inputs_multimodal_images_and_pdf():
     assert len(images) == 1
     assert images[0][0] == "image/jpeg"
     assert mock_extractor.extract_pdf.called
+
+
+def test_non_streaming_chat_collects_registered_kitchen_deal_tools():
+    from app.services.chat import _collect_chat_tools_and_prompt
+
+    fake_mcp = MagicMock()
+    fake_mcp.get_tools_for_user.return_value = ([], {}, "")
+    with (
+        patch("app.services.chat.get_mcp_manager", return_value=fake_mcp),
+        patch("app.services.chat.get_all_connector_tools_for_user", return_value=([], {}, "")),
+        patch("app.services.chat.get_household_ai_instructions_prompt", return_value=""),
+    ):
+        tools, _, labels, prompt = _collect_chat_tools_and_prompt("Sam", ["household"], allow_capture=True)
+
+    tool_names = {t["function"]["name"] for t in tools}
+    assert "search_kitchen_deals" in tool_names
+    assert "plan_meals_from_deals" in tool_names
+    assert "plan_meals_from_deals" in labels
+    assert "plan_meals_from_deals" in prompt
+
+
+def test_llm_client_routes_vision_and_extraction_models():
+    from types import SimpleNamespace
+    from app.llm import LLMClient
+
+    db_cfg = {
+        "provider": "openai",
+        "base_url": "https://api.openai.com/v1",
+        "api_key": "sk-test-slot-routing",
+        "model": "gpt-4o",
+        "chat_model": "gpt-4o",
+        "extraction_model": "gpt-4o-mini",
+        "vision_model": "gpt-4.1-mini",
+    }
+    captured_models: dict[str, str] = {}
+
+    def _fake_create(op: str, **kwargs):
+        captured_models[op] = kwargs["model"]
+        content = "{}" if op in ("extract_metadata", "recipe_extract") else "OCR text"
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    with patch("app.llm_router._load_db_ai_config", return_value=db_cfg):
+        client = LLMClient()
+
+    with patch.object(client, "_create_completion", side_effect=_fake_create):
+        client.extract_text_from_media(b"img", "image/jpeg", filename="receipt.jpg")
+        client.extract_metadata("Vet visit today", people_roster=[])
+        client.extract_recipe_structured("1 cup flour, mix and bake")
+
+    assert captured_models["vision_ocr"] == "gpt-4.1-mini"
+    assert captured_models["extract_metadata"] == "gpt-4o-mini"
+    assert captured_models["recipe_extract"] == "gpt-4o-mini"

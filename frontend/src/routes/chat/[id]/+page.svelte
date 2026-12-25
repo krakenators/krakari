@@ -24,10 +24,44 @@
 
 	let renderedStreamingHtml = $derived(streamingAnswer ? renderMarkdown(streamingAnswer) : '');
 
+	let hasPendingCapture = $derived(
+		messages.some((m) => {
+			const meta = m.metadata;
+			if (!meta) return false;
+			if (meta.smart_capture_status === 'queued' || meta.smart_capture_status === 'processing') {
+				return true;
+			}
+			const caps = meta.captures;
+			if (Array.isArray(caps)) {
+				return caps.some(
+					(c) =>
+						c &&
+						typeof c === 'object' &&
+						((c as { status?: unknown }).status === 'queued' ||
+							(c as { status?: unknown }).status === 'processing')
+				);
+			}
+			return false;
+		})
+	);
+
 	async function scrollToBottom() {
 		await tick();
 		if (scrollContainer) {
 			scrollContainer.scrollTop = scrollContainer.scrollHeight;
+		}
+	}
+
+	async function refreshThreadSilently(id: string) {
+		if (!id || busy) return;
+		try {
+			const data = await api.getThread(id);
+			if (id !== threadId) return;
+			thread = data;
+			messages = data.messages;
+			appState.upsertThreadInList(data);
+		} catch {
+			// Ignore transient poll errors; next tick or recordsVersion bump will retry
 		}
 	}
 
@@ -43,18 +77,37 @@
 		api
 			.getThread(id)
 			.then((data) => {
+				if (id !== threadId) return;
 				thread = data;
 				messages = data.messages;
 				scrollToBottom();
 			})
 			.catch((err) => {
+				if (id !== threadId) return;
 				errorMsg = err instanceof Error ? err.message : 'Unable to load chat thread';
 				thread = null;
 				messages = [];
 			})
 			.finally(() => {
-				loading = false;
+				if (id === threadId) loading = false;
 			});
+	});
+
+	$effect(() => {
+		const id = threadId;
+		void appState.recordsVersion;
+		if (!id || !hasPendingCapture || loading || busy) return;
+		void refreshThreadSilently(id);
+	});
+
+	$effect(() => {
+		const id = threadId;
+		if (!id || !hasPendingCapture) return;
+		const timer = setInterval(() => {
+			if (typeof document !== 'undefined' && document.hidden) return;
+			void refreshThreadSilently(id);
+		}, 3000);
+		return () => clearInterval(timer);
 	});
 
 	async function toggleShared() {

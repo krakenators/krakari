@@ -794,7 +794,7 @@ class LLMClient:
 
         completion = self._create_completion(
             "vision_ocr",
-            model=self.model,
+            model=self.vision_model,
             temperature=0.0,
             messages=[
                 {
@@ -847,7 +847,7 @@ class LLMClient:
         try:
             completion = self._create_completion(
                 "extract_metadata",
-                model=self.model,
+                model=self.extraction_model,
                 temperature=0.0,
                 response_format={"type": "json_object"},
                 messages=[
@@ -1199,7 +1199,7 @@ class LLMClient:
         try:
             completion = self._create_completion(
                 "recipe_extract",
-                model=self.model,
+                model=self.extraction_model,
                 temperature=0.1,
                 response_format={"type": "json_object"},
                 messages=[
