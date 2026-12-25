@@ -361,7 +361,20 @@
 	function formatAttrKey(k: string): string {
 		return k.replace(/_/g, ' ');
 	}
+
+	function handleDirectoryKeydown(e: KeyboardEvent) {
+		if (e.key !== 'Escape') return;
+		if (mergeSource) {
+			mergeSource = null;
+		} else if (modalOpen) {
+			modalOpen = false;
+		} else if (selectedEntityId) {
+			selectedEntityId = null;
+		}
+	}
 </script>
+
+<svelte:window onkeydown={handleDirectoryKeydown} />
 
 <div class="flex-1 overflow-y-auto px-4 py-6 md:px-8">
 	<div class="mx-auto max-w-4xl space-y-5 pb-10">
@@ -576,7 +589,12 @@
 {#if selectedEntity}
 	{@const Icon = iconForType(selectedEntity.entity_type)}
 	{@const attrEntries = Object.entries(selectedEntity.attributes || {}).filter(([, v]) => v !== null && String(v).trim() !== '')}
-	<div class="fixed inset-0 z-40 flex justify-end">
+	<div
+		role="dialog"
+		aria-modal="true"
+		aria-label={`${selectedEntity.canonical_name} details`}
+		class="fixed inset-0 z-[60] flex justify-end"
+	>
 		<button
 			type="button"
 			aria-label="Close entity details"

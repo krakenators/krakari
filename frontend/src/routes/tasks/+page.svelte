@@ -8,7 +8,6 @@
 		CheckSquare,
 		Circle,
 		Clock,
-		ListTodo,
 		Lock,
 		Pencil,
 		Plus,
@@ -18,19 +17,16 @@
 		Users
 	} from 'lucide-svelte';
 	import { api } from '$lib/api/client';
-	import ListsPanel from '$lib/components/ListsPanel.svelte';
 	import type { TaskItem, VisibilityScope } from '$lib/api/types';
+	import { confirmDialog } from '$lib/stores/confirm.svelte';
 	import { appState } from '$lib/stores/user.svelte';
-	import { formatShortDate } from '$lib/utils/markdown';
-
-	let mainTab = $state<'tasks' | 'lists'>('tasks');
+	import { formatShortDate, localTodayIso } from '$lib/utils/markdown';
 
 	$effect(() => {
 		const tabParam = page.url.searchParams.get('tab');
 		if (tabParam === 'lists') {
 			goto('/lists', { replaceState: true });
 		}
-		mainTab = 'tasks';
 	});
 
 	let tasks = $state<TaskItem[]>([]);
@@ -117,7 +113,9 @@
 	}
 
 	$effect(() => {
+		if (!appState.configLoaded) return;
 		void appState.currentUser;
+		void appState.recordsVersion;
 		void statusTab;
 		void scopeFilter;
 		loadTasks();
@@ -182,6 +180,13 @@
 	}
 
 	async function removeTask(task: TaskItem) {
+		const ok = await confirmDialog.ask({
+			title: 'Delete task?',
+			message: `Remove "${task.title}"? This cannot be undone.`,
+			confirmLabel: 'Delete',
+			destructive: true
+		});
+		if (!ok) return;
 		try {
 			await api.deleteTask(task.id);
 			tasks = tasks.filter((t) => t.id !== task.id);
@@ -228,7 +233,7 @@
 
 	function isOverdue(iso: string | null): boolean {
 		if (!iso) return false;
-		return new Date(iso).getTime() < Date.now();
+		return iso.slice(0, 10) < localTodayIso();
 	}
 </script>
 
@@ -238,52 +243,37 @@
 		<div class="flex flex-wrap items-center justify-between gap-3">
 			<div>
 				<h1 class="flex items-center gap-2 text-2xl font-semibold tracking-tight text-stone-900 dark:text-stone-100">
-					{#if mainTab === 'lists'}
-						<ListTodo class="h-6 w-6 text-amber-600 dark:text-amber-400" />
-						<span>Lists</span>
-					{:else}
-						<CheckSquare class="h-6 w-6 text-amber-600 dark:text-amber-400" />
-						<span>Tasks</span>
-					{/if}
+					<CheckSquare class="h-6 w-6 text-amber-600 dark:text-amber-400" />
+					<span>Tasks</span>
 				</h1>
 				<p class="mt-0.5 text-sm text-stone-500 dark:text-stone-400">
-					{#if mainTab === 'lists'}
-						Running shopping, errands &amp; packing lists (Groceries, Costco, Home Depot).
-					{:else}
-						Deadlines, reminders &amp; open loops across your household.
-					{/if}
+					Deadlines, reminders &amp; open loops across your household.
 				</p>
 			</div>
 
-			{#if mainTab === 'tasks'}
-				<div class="flex flex-wrap items-center gap-2">
-					<div class="inline-flex rounded-full border border-stone-200 bg-stone-100/80 p-0.5 text-xs font-medium dark:border-stone-800 dark:bg-stone-900">
-						<button
-							type="button"
-							onclick={() => (statusTab = 'active')}
-							class="rounded-full px-3 py-1 transition {statusTab === 'active'
-								? 'bg-white text-stone-900 shadow-2xs dark:bg-stone-800 dark:text-stone-100'
-								: 'text-stone-500 hover:text-stone-800 dark:text-stone-400'}"
-						>
-							Open
-						</button>
-						<button
-							type="button"
-							onclick={() => (statusTab = 'done')}
-							class="rounded-full px-3 py-1 transition {statusTab === 'done'
-								? 'bg-white text-stone-900 shadow-2xs dark:bg-stone-800 dark:text-stone-100'
-								: 'text-stone-500 hover:text-stone-800 dark:text-stone-400'}"
-						>
-							Completed
-						</button>
-					</div>
+			<div class="flex flex-wrap items-center gap-2">
+				<div class="inline-flex rounded-full border border-stone-200 bg-stone-100/80 p-0.5 text-xs font-medium dark:border-stone-800 dark:bg-stone-900">
+					<button
+						type="button"
+						onclick={() => (statusTab = 'active')}
+						class="rounded-full px-3 py-1 transition {statusTab === 'active'
+							? 'bg-white text-stone-900 shadow-2xs dark:bg-stone-800 dark:text-stone-100'
+							: 'text-stone-500 hover:text-stone-800 dark:text-stone-400'}"
+					>
+						Open
+					</button>
+					<button
+						type="button"
+						onclick={() => (statusTab = 'done')}
+						class="rounded-full px-3 py-1 transition {statusTab === 'done'
+							? 'bg-white text-stone-900 shadow-2xs dark:bg-stone-800 dark:text-stone-100'
+							: 'text-stone-500 hover:text-stone-800 dark:text-stone-400'}"
+					>
+						Completed
+					</button>
 				</div>
-			{/if}
+			</div>
 		</div>
-
-		{#if mainTab === 'lists'}
-			<ListsPanel />
-		{:else}
 
 		<!-- Quick-Add Task Form -->
 		<form
@@ -693,7 +683,6 @@
 			{:else}
 				{@render taskList('Completed', doneTasks)}
 			{/if}
-		{/if}
 		{/if}
 	</div>
 </div>
