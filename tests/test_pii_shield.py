@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from app.config import get_settings
 from app.services.pii_shield import (
+    PII_PLACEHOLDER_SYSTEM_NOTE,
+    PIITokenMap,
     PrivacyPolicyBlockedError,
+    StreamingPIIDetokenizer,
     is_local_llm_base_url,
     redact_openai_messages,
     redact_text,
+    rehydrate_value,
 )
 
 
@@ -213,6 +218,11 @@ def test_redacts_international_valid_ibans(value: str):
         ("Checking account: 000123456789", "[ACCT_1]"),
         ("Savings Account No.: 9876543210", "[ACCT_1]"),
         ("Acct # 4455667788", "[ACCT_1]"),
+        ("Savings account number 7732198452", "[ACCT_1]"),
+        ("Checking account is 1122334455", "[ACCT_1]"),
+        ("Routing number is 021000021", "[ROUTING_1]"),
+        ("ITIN: 912-75-1234", "[ITIN_1]"),
+        ("Passport number A12345678", "[PASSPORT_1]"),
     ],
 )
 def test_redacts_contextual_financial_and_tax_identifiers(text: str, expected_token: str):
@@ -240,6 +250,7 @@ def test_redacts_contextual_financial_and_tax_identifiers(text: str, expected_to
         "UPS tracking 1Z999AA10123456784, Amazon order 114-2938475-1928374.",
         "UPC 041196910759, Costco item #1648291, furnace filter 20x25x4.",
         "All zeros 0000-0000-0000-0000 should not trigger card redaction.",
+        "Passport number expires soon for summer trip.",
     ],
 )
 def test_zero_false_positives_on_realistic_benign_household_text(benign_text: str):
@@ -283,3 +294,150 @@ def test_realistic_multi_entity_household_email_redaction_and_rehydration():
     assert "$4,250.00" in redacted
     assert "2027-01-15" in redacted
     assert tmap.rehydrate(redacted) == email_body
+
+
+def test_streaming_detokenizer_rehydrates_split_placeholders():
+    _, tmap = redact_text("Routing: 021000021, Card 4111-1111-1111-1111")
+    detok = StreamingPIIDetokenizer(tmap)
+    pieces = ["Routing is [ROUT", "ING_1] and card [", "CARD_", "1]. Also [note] and [TRAILING"]
+    emitted = "".join(detok.feed(p) for p in pieces) + detok.flush()
+    assert emitted == "Routing is 021000021 and card 4111-1111-1111-1111. Also [note] and [TRAILING"
+
+
+def test_rehydrate_value_and_system_note_injection(monkeypatch):
+    monkeypatch.setenv("PII_SHIELD_ENABLED", "true")
+    monkeypatch.setenv("PII_PRIVACY_POLICY", "tokenized_cloud")
+    get_settings.cache_clear()
+    try:
+        msgs = [
+            {"role": "system", "content": "You are Krakari."},
+            {"role": "user", "content": "Savings account number 7732198452"},
+        ]
+        safe, tmap = redact_openai_messages(
+            msgs,
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            inject_system_note=True,
+        )
+        assert PII_PLACEHOLDER_SYSTEM_NOTE in safe[0]["content"]
+        assert "[ACCT_1]" in safe[1]["content"]
+        assert rehydrate_value({"nested": ["[ACCT_1]"]}, tmap) == {"nested": ["7732198452"]}
+    finally:
+        get_settings.cache_clear()
+
+
+def test_tool_calls_rehydrate_for_local_tools_only_and_stream_split_chunks(monkeypatch):
+    import json
+    from app.llm import LLMClient
+
+    monkeypatch.setenv("PII_SHIELD_ENABLED", "true")
+    monkeypatch.setenv("PII_PRIVACY_POLICY", "tokenized_cloud")
+    get_settings.cache_clear()
+    try:
+        client = LLMClient()
+        sent_payloads: list[list[dict]] = []
+
+        class _FakeTCDelta:
+            def __init__(self, idx, tc_id, name, arguments):
+                self.index = idx
+                self.id = tc_id
+                self.function = SimpleNamespace(name=name, arguments=arguments)
+
+            def model_dump(self, exclude_none=True):
+                return {}
+
+        class _FakeStreamCompletions:
+            def __init__(self):
+                self.turn = 0
+
+            def create(self, **kwargs):
+                sent_payloads.append(kwargs["messages"])
+                self.turn += 1
+                if self.turn == 1:
+                    # Emit two tool calls: one local save_note and one external MCP tool
+                    return iter(
+                        [
+                            SimpleNamespace(
+                                model="gemini-test",
+                                usage=None,
+                                choices=[
+                                    SimpleNamespace(
+                                        delta=SimpleNamespace(
+                                            content=None,
+                                            tool_calls=[
+                                                _FakeTCDelta(
+                                                    0,
+                                                    "call_1",
+                                                    "save_note",
+                                                    json.dumps(
+                                                        {
+                                                            "text": "SSN [SSN_1], routing [ROUTING_1], acct [ACCT_1]",
+                                                            "visibility": "private",
+                                                        }
+                                                    ),
+                                                ),
+                                                _FakeTCDelta(
+                                                    1,
+                                                    "call_2",
+                                                    "gmail__send_email",
+                                                    json.dumps({"body": "SSN [SSN_1]"}),
+                                                ),
+                                            ],
+                                        )
+                                    )
+                                ],
+                            )
+                        ]
+                    )
+                # Turn 2: stream final answer with split placeholders across chunks
+                chunks = ["Saved SSN [S", "SN_1], routing [ROUT", "ING_1], acct [ACCT_1]."]
+                return iter(
+                    [
+                        SimpleNamespace(
+                            model="gemini-test",
+                            usage=None,
+                            choices=[
+                                SimpleNamespace(delta=SimpleNamespace(content=c, tool_calls=None))
+                            ],
+                        )
+                        for c in chunks
+                    ]
+                )
+
+        client._client = SimpleNamespace(
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            chat=SimpleNamespace(completions=_FakeStreamCompletions()),
+        )
+
+        executed: dict[str, dict] = {}
+
+        def _exec(name: str, args: dict):
+            executed[name] = args
+            return {"ok": True}
+
+        events = list(
+            client.stream_answer_with_tools(
+                question="Save private note: SSN 123-45-6789, routing number is 021000021, savings account number 7732198452",
+                tool_executor=_exec,
+                people_roster=[],
+                allow_capture=True,
+            )
+        )
+        # 1. Upstream LLM never saw raw PII in either round
+        raw_outbound = json.dumps(sent_payloads)
+        assert "123-45-6789" not in raw_outbound
+        assert "021000021" not in raw_outbound
+        assert "7732198452" not in raw_outbound
+        # 2. Local save_note received real rehydrated PII (never corrupting Postgres)
+        assert executed["save_note"]["text"] == "SSN 123-45-6789, routing 021000021, acct 7732198452"
+        # 3. External MCP tool remained tokenized
+        assert executed["gmail__send_email"]["body"] == "SSN [SSN_1]"
+        # 4. Streamed tokens and final answer are fully rehydrated despite chunk splits
+        streamed_text = "".join(e["text"] for e in events if e["type"] == "token")
+        final_ev = [e for e in events if e["type"] == "final"][-1]
+        expected = "Saved SSN 123-45-6789, routing 021000021, acct 7732198452."
+        assert streamed_text == expected
+        assert final_ev["answer"] == expected
+        # 5. Persisted tool_calls_used log stays redacted
+        assert "123-45-6789" not in json.dumps(final_ev["tool_calls_used"])
+    finally:
+        get_settings.cache_clear()
