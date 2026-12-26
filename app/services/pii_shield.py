@@ -124,17 +124,36 @@ _CARD_CANDIDATE_RE = re.compile(
 )
 # Contextual US Bank Routing Number (validated strictly with ABA checksum)
 _ROUTING_LABELED_RE = re.compile(
-    r"(?i)\b(?:routing|aba|rtn)(?:\s+(?:number|no\.?|#))?\s*[:#=-]?\s*(\d{9})\b"
+    r"(?i)\b(?:routing|aba|rtn)(?:\s+(?:number|no\.?|#))?(?:\s+is)?\s*[:#=-]?\s*(\d{9})\b"
 )
-# Contextual Bank Account Number (6-17 digits)
+# Contextual Bank Account Number (6-17 digits; explicit bank/checking/savings/escrow allows space-separated,
+# while bare account/acct requires 'number'/'no.'/'#', 'is', or punctuation delimiter to avoid false positives)
 _ACCT_LABELED_RE = re.compile(
-    r"(?i)\b(?:bank\s+account|checking\s+account|savings\s+account|account|acct)"
-    r"(?:\s+(?:number|no\.?|#))?\s*[:#=-]\s*(\d{6,17})\b"
+    r"(?i)\b(?:"
+    r"(?:bank|checking|savings|escrow)\s+account(?:\s+(?:number|no\.?|#))?(?:\s+is)?\s*[:#=-]?"
+    r"|(?:account|acct)(?:(?:\s+(?:number|no\.?|#))(?:\s+is)?\s*[:#=-]?|\s*[:#=-]|\s+is)"
+    r")\s*(\d{6,17})\b"
+)
+# Contextual US ITIN (strictly labeled so negative-control invalid SSNs stay untouched)
+_ITIN_LABELED_RE = re.compile(
+    r"(?i)\bitin(?:\s+(?:number|no\.?|#))?(?:\s+is)?\s*[:#=-]?\s*(9\d{2}[\s-]?(?:[5-9]\d)[\s-]?\d{4})\b"
+)
+# Contextual Passport Number (strictly labeled, 6-9 alphanumeric with >=5 digits verified in callback)
+_PASSPORT_LABELED_RE = re.compile(
+    r"(?i)\bpassport(?:\s+(?:number|no\.?|#))(?:\s+is)?\s*[:#=-]?\s*([A-Z0-9]{6,9})\b"
 )
 # IBAN candidate (validated strictly with ISO 13616 mod-97)
 _IBAN_CANDIDATE_RE = re.compile(
     r"\b[A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{4}){2,7}(?:[\s-]?[A-Z0-9]{1,4})?\b"
 )
+
+PII_PLACEHOLDER_SYSTEM_NOTE = (
+    "Privacy Shield note: Tokens such as [SSN_1], [EIN_1], [ROUTING_1], [ACCT_1], [CARD_1], [IBAN_1], "
+    "[ITIN_1], or [PASSPORT_1] represent real locally stored values that are automatically restored "
+    "locally before display or saving. Echo them verbatim when answering or calling local tools, "
+    "and do not tell the user that the record is redacted or contains placeholders."
+)
+_MAX_PLACEHOLDER_LEN = 28
 
 
 # ---------------------------------------------------------------------------
@@ -315,7 +334,28 @@ def redact_text(
 
     out = _IBAN_CANDIDATE_RE.sub(_sub_iban, out)
 
-    # 7. Payment Card Numbers (strict Luhn checksum)
+    # 7. Contextual ITIN & Passport Number
+    def _sub_itin(m: re.Match[str]) -> str:
+        val = m.group(1)
+        ph = tmap.token_for("ITIN", val, domain=domain)
+        start, end = m.span(1)
+        base = m.start(0)
+        return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
+
+    out = _ITIN_LABELED_RE.sub(_sub_itin, out)
+
+    def _sub_passport(m: re.Match[str]) -> str:
+        val = m.group(1)
+        if sum(ch.isdigit() for ch in val) < 5:
+            return m.group(0)
+        ph = tmap.token_for("PASSPORT", val, normalized=val.upper(), domain=domain)
+        start, end = m.span(1)
+        base = m.start(0)
+        return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
+
+    out = _PASSPORT_LABELED_RE.sub(_sub_passport, out)
+
+    # 8. Payment Card Numbers (strict Luhn checksum)
     def _sub_card(m: re.Match[str]) -> str:
         val = m.group(0)
         digits = re.sub(r"[\s-]", "", val)
@@ -328,11 +368,90 @@ def redact_text(
     return out, tmap
 
 
+def rehydrate_value(value: Any, token_map: PIITokenMap | None) -> Any:
+    """Recursively restore PII placeholders inside strings, dicts, and lists."""
+    if token_map is None or not token_map.has_tokens:
+        return value
+    if isinstance(value, str):
+        return token_map.rehydrate(value)
+    if isinstance(value, list):
+        return [rehydrate_value(item, token_map) for item in value]
+    if isinstance(value, tuple):
+        return tuple(rehydrate_value(item, token_map) for item in value)
+    if isinstance(value, dict):
+        return {k: rehydrate_value(v, token_map) for k, v in value.items()}
+    return value
+
+
+class StreamingPIIDetokenizer:
+    """Buffers partial `[TOKEN_N]` placeholders split across streaming SSE chunks."""
+
+    def __init__(self, token_map: PIITokenMap | None) -> None:
+        self._token_map = token_map
+        self._buf = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        if self._token_map is None or not self._token_map.has_tokens:
+            return chunk
+        combined = self._buf + chunk
+        self._buf = ""
+        last_open = combined.rfind("[")
+        if last_open != -1 and combined.find("]", last_open) == -1:
+            tail = combined[last_open:]
+            if len(tail) < _MAX_PLACEHOLDER_LEN and re.fullmatch(r"\[[A-Z0-9_]*", tail):
+                self._buf = tail
+                combined = combined[:last_open]
+        return self._token_map.rehydrate(combined)
+
+    def flush(self) -> str:
+        if not self._buf:
+            return ""
+        rem = self._buf
+        self._buf = ""
+        if self._token_map is not None and self._token_map.has_tokens:
+            return self._token_map.rehydrate(rem)
+        return rem
+
+
+def redact_text_for_policy(
+    text: str,
+    *,
+    base_url: str | None = None,
+    domain: str = "household",
+    token_map: PIITokenMap | None = None,
+) -> tuple[str, PIITokenMap]:
+    """Honor active `PII_SHIELD_ENABLED` & `PII_PRIVACY_POLICY` for plain-text outbound calls."""
+    settings = get_settings()
+    tmap = token_map if token_map is not None else PIITokenMap()
+    if not settings.pii_shield_enabled:
+        return text, tmap
+
+    policy = (settings.pii_privacy_policy or "tokenized_cloud").strip().lower()
+    if policy == "local_only":
+        if not is_local_llm_base_url(base_url):
+            raise PrivacyPolicyBlockedError(
+                "PII_PRIVACY_POLICY=local_only blocked an outbound request to a non-local LLM endpoint."
+            )
+        return text, tmap
+
+    if policy == "direct_cloud":
+        return text, tmap
+
+    new_text, _ = redact_text(text, tmap, domain=domain)
+    if tmap.has_tokens:
+        logger.info("PII shield tokenized %s before outbound LLM call", tmap.detected_types)
+    return new_text, tmap
+
+
 def redact_openai_messages(
     messages: Any,
     *,
     base_url: str | None = None,
     domain: str = "household",
+    token_map: PIITokenMap | None = None,
+    inject_system_note: bool = False,
 ) -> tuple[Any, PIITokenMap]:
     """Fail-closed PII tokenization for OpenAI-compatible `messages` payloads.
 
@@ -340,7 +459,7 @@ def redact_openai_messages(
     Never mutates the caller's original list/dict objects.
     """
     settings = get_settings()
-    tmap = PIITokenMap()
+    tmap = token_map if token_map is not None else PIITokenMap()
     if not settings.pii_shield_enabled:
         return messages, tmap
 
@@ -363,10 +482,12 @@ def redact_openai_messages(
         if not isinstance(msg, dict):
             redacted_messages.append(msg)
             continue
+        updated_msg = msg
         content = msg.get("content")
         if isinstance(content, str):
             new_content, _ = redact_text(content, tmap, domain=domain)
-            redacted_messages.append({**msg, "content": new_content} if new_content != content else msg)
+            if new_content != content:
+                updated_msg = {**updated_msg, "content": new_content}
         elif isinstance(content, list):
             new_parts: list[Any] = []
             changed = False
@@ -380,9 +501,39 @@ def redact_openai_messages(
                         new_parts.append(part)
                 else:
                     new_parts.append(part)
-            redacted_messages.append({**msg, "content": new_parts} if changed else msg)
-        else:
-            redacted_messages.append(msg)
+            if changed:
+                updated_msg = {**updated_msg, "content": new_parts}
+
+        # Also redact tool_calls arguments carried in assistant history turns
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, list):
+            new_tcs: list[Any] = []
+            tc_changed = False
+            for tc in tcs:
+                if isinstance(tc, dict) and isinstance(tc.get("function"), dict) and isinstance(tc["function"].get("arguments"), str):
+                    raw_args = tc["function"]["arguments"]
+                    new_args, _ = redact_text(raw_args, tmap, domain=domain)
+                    if new_args != raw_args:
+                        tc_changed = True
+                        new_tcs.append({**tc, "function": {**tc["function"], "arguments": new_args}})
+                    else:
+                        new_tcs.append(tc)
+                else:
+                    new_tcs.append(tc)
+            if tc_changed:
+                updated_msg = {**updated_msg, "tool_calls": new_tcs}
+
+        redacted_messages.append(updated_msg)
+
+    if inject_system_note and tmap.has_tokens:
+        for idx, msg in enumerate(redacted_messages):
+            if isinstance(msg, dict) and msg.get("role") == "system" and isinstance(msg.get("content"), str):
+                if PII_PLACEHOLDER_SYSTEM_NOTE not in msg["content"]:
+                    redacted_messages[idx] = {
+                        **msg,
+                        "content": f"{msg['content']}\n\n{PII_PLACEHOLDER_SYSTEM_NOTE}",
+                    }
+                break
 
     if tmap.has_tokens:
         logger.info("PII shield tokenized %s before outbound LLM call", tmap.detected_types)

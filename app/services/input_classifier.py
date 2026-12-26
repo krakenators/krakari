@@ -19,7 +19,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.config import get_settings
 from app.llm_router import get_effective_ai_config, get_llm_router
+from app.services.pii_shield import is_local_llm_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +95,7 @@ def classify_capture_input(
     *,
     explicit_domain: str | None = None,
     category: str | None = None,
+    visibility: str | None = None,
     title: str | None = None,
     caption: str | None = None,
     text: str | None = None,
@@ -129,12 +132,34 @@ def classify_capture_input(
             reason="Matched store circular / weekly deals keyword",
         )
 
+    # Never send private or sensitive financial/medical uploads to cloud classification
+    norm_vis = (visibility or "").strip().lower()
+    if norm_vis == "private" or norm_cat in ("finance", "medical", "dental", "health"):
+        return ClassificationResult(
+            domain="household",
+            confidence=1.0,
+            method="privacy_skip",
+            reason="Sensitive/private upload kept directly in household vault",
+        )
+
     # Only spend an LLM classification call when there are file attachments (photos/PDFs)
     # where the user didn't pick an explicit Destination — plain text notes stay fast.
     if not att_list:
         return ClassificationResult(domain="household", confidence=1.0, method="fallback", reason="Plain note")
 
     cfg = get_effective_ai_config()
+    settings = get_settings()
+    if (
+        settings.pii_shield_enabled
+        and (settings.pii_privacy_policy or "").strip().lower() == "local_only"
+        and not is_local_llm_base_url(cfg.base_url)
+    ):
+        return ClassificationResult(
+            domain="household",
+            confidence=1.0,
+            method="privacy_skip",
+            reason="Skipped cloud classification under local_only privacy policy",
+        )
     if not cfg.api_key and cfg.provider != "ollama":
         return ClassificationResult(domain="household", confidence=0.5, method="fallback", reason="LLM not configured")
 

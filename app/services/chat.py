@@ -1596,6 +1596,7 @@ def capture_in_thread(
     classification = classify_capture_input(
         explicit_domain=domain,
         category=category,
+        visibility=resolved_vis,
         title=title,
         caption=caption,
         text=clean_text,

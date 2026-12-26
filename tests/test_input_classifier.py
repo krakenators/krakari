@@ -81,3 +81,48 @@ def test_multimodal_llm_classifier_routes_circular_and_recipe_photos(tmp_path: P
             assert res_rec.method == "llm"
     finally:
         get_settings.cache_clear()
+
+
+def test_classifier_skips_cloud_llm_for_private_financial_or_local_only(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_MODEL", "gemini-3.5-flash")
+    monkeypatch.setenv("PII_SHIELD_ENABLED", "true")
+    monkeypatch.setenv("PII_PRIVACY_POLICY", "tokenized_cloud")
+    get_settings.cache_clear()
+
+    pdf = tmp_path / "closing_disclosure.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    mock_router = MagicMock()
+
+    try:
+        with patch("app.services.input_classifier.get_llm_router", return_value=mock_router):
+            res_priv = classify_capture_input(
+                explicit_domain="household",
+                visibility="private",
+                attachments=[{"file_path": pdf, "filename": pdf.name, "content_type": "application/pdf"}],
+            )
+            assert res_priv.domain == "household"
+            assert res_priv.method == "privacy_skip"
+            mock_router.extract_json.assert_not_called()
+
+            res_fin = classify_capture_input(
+                explicit_domain="household",
+                category="finance",
+                attachments=[{"file_path": pdf, "filename": pdf.name, "content_type": "application/pdf"}],
+            )
+            assert res_fin.domain == "household"
+            assert res_fin.method == "privacy_skip"
+            mock_router.extract_json.assert_not_called()
+
+            monkeypatch.setenv("PII_PRIVACY_POLICY", "local_only")
+            get_settings.cache_clear()
+            res_local = classify_capture_input(
+                explicit_domain="household",
+                attachments=[{"file_path": pdf, "filename": pdf.name, "content_type": "application/pdf"}],
+            )
+            assert res_local.domain == "household"
+            assert res_local.method == "privacy_skip"
+            mock_router.extract_json.assert_not_called()
+    finally:
+        get_settings.cache_clear()

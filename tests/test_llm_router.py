@@ -134,3 +134,68 @@ def test_router_gemini_web_search_grounding(monkeypatch):
             assert mock_post.call_args.kwargs["json"]["tools"] == [{"google_search": {}}]
     finally:
         get_settings.cache_clear()
+
+
+def test_router_extract_json_and_web_search_apply_pii_shield(monkeypatch):
+    from app.services.pii_shield import PrivacyPolicyBlockedError
+
+    monkeypatch.setenv("PII_SHIELD_ENABLED", "true")
+    monkeypatch.setenv("PII_PRIVACY_POLICY", "tokenized_cloud")
+    monkeypatch.setenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
+    monkeypatch.setenv("LLM_API_KEY", "AIzaTestKey1234")
+    monkeypatch.setenv("LLM_MODEL", "gemini-3.5-flash")
+    get_settings.cache_clear()
+
+    router = LLMRouter()
+
+    # 1. Anthropic extract_json redacts outbound prompt and rehydrates response
+    anthropic_db = {
+        "provider": "anthropic",
+        "base_url": "https://api.anthropic.com/v1",
+        "api_key": "sk-ant-test-key",
+        "model": "claude-sonnet-4-20250514",
+    }
+    mock_ant = MagicMock(status_code=200)
+    mock_ant.json.return_value = {
+        "content": [{"type": "text", "text": '{"summary": "Record for [SSN_1]"}'}]
+    }
+    try:
+        with (
+            patch("app.llm_router._load_db_ai_config", return_value=anthropic_db),
+            patch("app.llm_router.httpx.post", return_value=mock_ant) as mock_post,
+        ):
+            parsed = router.extract_json(
+                task="extraction",
+                system_prompt="Classify document.",
+                user_prompt="Borrower SSN 123-45-6789",
+            )
+            outbound = json.dumps(mock_post.call_args.kwargs["json"])
+            assert "123-45-6789" not in outbound
+            assert "[SSN_1]" in outbound
+            assert parsed["summary"] == "Record for 123-45-6789"
+
+        # 2. Gemini web_search redacts outbound query and rehydrates summary
+        mock_gem = MagicMock(status_code=200)
+        mock_gem.json.return_value = {
+            "candidates": [
+                {"content": {"parts": [{"text": "Info for [ROUTING_1]"}]}, "groundingMetadata": {}}
+            ]
+        }
+        with (
+            patch("app.llm_router._load_db_ai_config", return_value=None),
+            patch("app.llm_router.httpx.post", return_value=mock_gem) as mock_post,
+        ):
+            ws = router.web_search("bank for routing number is 021000021")
+            outbound = json.dumps(mock_post.call_args.kwargs["json"])
+            assert "021000021" not in outbound
+            assert "[ROUTING_1]" in outbound
+            assert ws["summary"] == "Info for 021000021"
+
+        # 3. local_only blocks cloud web_search fail-closed
+        monkeypatch.setenv("PII_PRIVACY_POLICY", "local_only")
+        get_settings.cache_clear()
+        with patch("app.llm_router._load_db_ai_config", return_value=None):
+            with pytest.raises(PrivacyPolicyBlockedError):
+                router.web_search("chicken dinner recipes")
+    finally:
+        get_settings.cache_clear()

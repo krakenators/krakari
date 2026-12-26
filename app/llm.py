@@ -5,6 +5,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from datetime import date
+from types import SimpleNamespace
 from typing import Any
 
 from openai import OpenAI
@@ -12,7 +13,12 @@ from openai import OpenAI
 from app.config import get_settings
 from app.observability import extract_usage_tokens, record_llm_call
 from app.schemas import ExtractionResult
-from app.services.pii_shield import redact_openai_messages
+from app.services.pii_shield import (
+    PIITokenMap,
+    StreamingPIIDetokenizer,
+    redact_openai_messages,
+    rehydrate_value,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -659,26 +665,34 @@ class LLMClient:
             else None
         )
 
-    def _create_completion(self, operation: str, **kwargs: Any) -> Any:
+    def _create_completion(
+        self,
+        operation: str,
+        *,
+        token_map: PIITokenMap | None = None,
+        **kwargs: Any,
+    ) -> Any:
         assert self._client is not None
         start = time.perf_counter()
         call_kwargs = dict(kwargs)
         base_url = str(getattr(self._client, "base_url", "") or "")
         # Fail-closed Stage 1 PII tokenization before any outbound LLM call
-        token_map = None
+        active_tmap = token_map
         if "messages" in call_kwargs:
-            safe_messages, token_map = redact_openai_messages(
+            safe_messages, active_tmap = redact_openai_messages(
                 call_kwargs["messages"],
                 base_url=base_url,
+                token_map=token_map,
+                inject_system_note=True,
             )
             call_kwargs["messages"] = safe_messages
         try:
             completion = self._client.chat.completions.create(**call_kwargs)
-            if token_map is not None and token_map.has_tokens:
+            if active_tmap is not None and active_tmap.has_tokens:
                 for choice in getattr(completion, "choices", None) or []:
                     msg = getattr(choice, "message", None)
                     if msg is not None and isinstance(getattr(msg, "content", None), str):
-                        msg.content = token_map.rehydrate(msg.content)
+                        msg.content = active_tmap.rehydrate(msg.content)
             elapsed = time.perf_counter() - start
             in_tok, out_tok, reason_tok = extract_usage_tokens(getattr(completion, "usage", None))
             model_used = getattr(completion, "model", None) or kwargs.get("model") or self.model
@@ -702,7 +716,13 @@ class LLMClient:
             )
             raise
 
-    def _iter_stream_completion(self, operation: str, **kwargs: Any) -> Iterator[Any]:
+    def _iter_stream_completion(
+        self,
+        operation: str,
+        *,
+        token_map: PIITokenMap | None = None,
+        **kwargs: Any,
+    ) -> Iterator[Any]:
         assert self._client is not None
         start = time.perf_counter()
         call_kwargs = dict(kwargs)
@@ -710,11 +730,13 @@ class LLMClient:
         call_kwargs.setdefault("stream_options", {"include_usage": True})
         base_url = str(getattr(self._client, "base_url", "") or "")
         # Fail-closed Stage 1 PII tokenization before any outbound streaming LLM call
-        token_map = None
+        active_tmap = token_map
         if "messages" in call_kwargs:
-            safe_messages, token_map = redact_openai_messages(
+            safe_messages, active_tmap = redact_openai_messages(
                 call_kwargs["messages"],
                 base_url=base_url,
+                token_map=token_map,
+                inject_system_note=True,
             )
             call_kwargs["messages"] = safe_messages
         try:
@@ -739,6 +761,7 @@ class LLMClient:
         out_tok = 0
         reason_tok = 0
         status = "ok"
+        detok = StreamingPIIDetokenizer(active_tmap)
         try:
             for chunk in stream:
                 chunk_model = getattr(chunk, "model", None)
@@ -750,12 +773,21 @@ class LLMClient:
                     in_tok = max(in_tok, c_in)
                     out_tok = max(out_tok, c_out)
                     reason_tok = max(reason_tok, c_reason)
-                if token_map is not None and token_map.has_tokens:
+                if active_tmap is not None and active_tmap.has_tokens:
                     for choice in getattr(chunk, "choices", None) or []:
                         delta = getattr(choice, "delta", None)
                         if delta is not None and isinstance(getattr(delta, "content", None), str):
-                            delta.content = token_map.rehydrate(delta.content)
+                            delta.content = detok.feed(delta.content)
                 yield chunk
+            flushed = detok.flush()
+            if flushed:
+                yield SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(content=flushed, tool_calls=None)
+                        )
+                    ]
+                )
         except Exception:
             status = "error"
             raise
@@ -921,10 +953,12 @@ class LLMClient:
         messages.append({"role": "user", "content": question})
 
         tool_calls_used: list[str] = []
+        turn_token_map = PIITokenMap()
 
         for _ in range(effective_rounds):
             completion = self._create_completion(
                 "chat",
+                token_map=turn_token_map,
                 model=self.model,
                 temperature=0.1,
                 messages=messages,
@@ -934,7 +968,7 @@ class LLMClient:
             msg = completion.choices[0].message
 
             if not msg.tool_calls:
-                return (msg.content or "").strip(), tool_calls_used
+                return turn_token_map.rehydrate((msg.content or "").strip()), tool_calls_used
 
             messages.append(msg.model_dump(exclude_none=True))
 
@@ -945,7 +979,8 @@ class LLMClient:
                 except json.JSONDecodeError:
                     args = {}
                 tool_calls_used.append(f"{fn_name}({json.dumps(args)})")
-                result = tool_executor(fn_name, args)
+                exec_args = args if "__" in fn_name else rehydrate_value(args, turn_token_map)
+                result = tool_executor(fn_name, exec_args)
                 messages.append(
                     {
                         "role": "tool",
@@ -966,13 +1001,14 @@ class LLMClient:
         )
         final = self._create_completion(
             "chat_synthesis",
+            token_map=turn_token_map,
             model=self.model,
             temperature=0.1,
             messages=messages,
             tools=active_tools,
             tool_choice="none",
         )
-        text = (final.choices[0].message.content or "").strip()
+        text = turn_token_map.rehydrate((final.choices[0].message.content or "").strip())
         if not text:
             text = "I searched your family records but could not find any matching record for that question."
         return text, tool_calls_used
@@ -1039,10 +1075,12 @@ class LLMClient:
         messages.append({"role": "user", "content": question})
 
         tool_calls_used: list[str] = []
+        turn_token_map = PIITokenMap()
 
         for _ in range(effective_rounds):
             stream = self._iter_stream_completion(
                 "chat_stream",
+                token_map=turn_token_map,
                 model=self.model,
                 temperature=0.1,
                 messages=messages,
@@ -1093,7 +1131,7 @@ class LLMClient:
                                 entry[extra_key] = extra_val
 
             if not tc_order:
-                answer = "".join(content_parts).strip()
+                answer = turn_token_map.rehydrate("".join(content_parts).strip())
                 yield {"type": "final", "answer": answer, "tool_calls_used": tool_calls_used}
                 return
 
@@ -1118,7 +1156,8 @@ class LLMClient:
                     "tool": fn_name,
                     "label": friendly_tool_label(fn_name, args, extra_labels=extra_tool_labels),
                 }
-                result = tool_executor(fn_name, args)
+                exec_args = args if "__" in fn_name else rehydrate_value(args, turn_token_map)
+                result = tool_executor(fn_name, exec_args)
                 messages.append(
                     {
                         "role": "tool",
@@ -1140,6 +1179,7 @@ class LLMClient:
         )
         final_stream = self._iter_stream_completion(
             "chat_stream_synthesis",
+            token_map=turn_token_map,
             model=self.model,
             temperature=0.1,
             messages=messages,
@@ -1155,7 +1195,7 @@ class LLMClient:
                 final_parts.append(delta.content)
                 yield {"type": "token", "text": delta.content}
 
-        text = "".join(final_parts).strip()
+        text = turn_token_map.rehydrate("".join(final_parts).strip())
         if not text:
             text = "I searched your family records but could not find any matching record for that question."
             yield {"type": "token", "text": text}

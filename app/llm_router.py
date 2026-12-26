@@ -24,6 +24,12 @@ from app.services.app_settings import (
     get_app_setting,
     set_app_setting,
 )
+from app.services.pii_shield import (
+    PII_PLACEHOLDER_SYSTEM_NOTE,
+    PIITokenMap,
+    redact_openai_messages,
+    redact_text_for_policy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -470,14 +476,21 @@ class LLMRouter:
             )
 
         if cfg.capabilities.api_format == "anthropic":
+            tmap = PIITokenMap()
+            safe_sys, _ = redact_text_for_policy(system_prompt, base_url=cfg.base_url, token_map=tmap)
+            safe_user, _ = redact_text_for_policy(user_prompt, base_url=cfg.base_url, token_map=tmap)
+            if tmap.has_tokens:
+                safe_sys = f"{safe_sys}\n\n{PII_PLACEHOLDER_SYSTEM_NOTE}"
             raw = self._call_anthropic_messages(
                 cfg=cfg,
                 model=model,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
+                system_prompt=safe_sys,
+                user_prompt=safe_user,
                 images=images,
                 temperature=temperature,
             )
+            if tmap.has_tokens:
+                raw = tmap.rehydrate(raw)
             return _parse_json_object(raw)
 
         client = OpenAI(base_url=cfg.base_url, api_key=cfg.api_key or "ollama", timeout=60.0)
@@ -490,19 +503,26 @@ class LLMRouter:
         else:
             user_content = user_prompt
 
-        kwargs: dict[str, Any] = {
-            "model": model,
-            "temperature": temperature,
-            "messages": [
+        safe_messages, tmap = redact_openai_messages(
+            [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
+            base_url=cfg.base_url,
+            inject_system_note=True,
+        )
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "temperature": temperature,
+            "messages": safe_messages,
         }
         if cfg.capabilities.supports_json_mode:
             kwargs["response_format"] = {"type": "json_object"}
 
         resp = client.chat.completions.create(**kwargs)  # type: ignore[arg-type]
         raw = (resp.choices[0].message.content or "{}").strip()
+        if tmap.has_tokens:
+            raw = tmap.rehydrate(raw)
         return _parse_json_object(raw)
 
     def web_search(self, prompt: str, *, max_sources: int = 10) -> dict[str, Any]:
@@ -518,12 +538,13 @@ class LLMRouter:
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{quote(clean_model, safe='.-_')}:generateContent"
         )
+        safe_prompt, tmap = redact_text_for_policy(prompt, base_url=endpoint)
         try:
             resp = httpx.post(
                 endpoint,
                 headers={"Content-Type": "application/json", "x-goog-api-key": cfg.api_key},
                 json={
-                    "contents": [{"parts": [{"text": prompt}]}],
+                    "contents": [{"parts": [{"text": safe_prompt}]}],
                     "tools": [{"google_search": {}}],
                     "generationConfig": {"temperature": 0.3},
                 },
@@ -545,6 +566,8 @@ class LLMRouter:
             if isinstance(p, dict) and p.get("text")
         ]
         grounded_summary = "\n".join(text_parts).strip()
+        if tmap.has_tokens and grounded_summary:
+            grounded_summary = tmap.rehydrate(grounded_summary)
 
         chunks = (cand0.get("groundingMetadata") or {}).get("groundingChunks") or []
         web_candidates: list[dict[str, str]] = []
