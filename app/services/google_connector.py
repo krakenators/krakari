@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -34,6 +36,46 @@ _ACCOUNT_PARAM_DESC = (
     "Optional account selector (email address, label, 'personal', or 'shared'). "
     "Omit on read tools to query all connected personal and shared household accounts."
 )
+_GMAIL_LINK_RE = re.compile(r"https://mail\.google\.com/[^\s<>\"')]+", re.IGNORECASE)
+
+
+def build_gmail_message_url(thread_or_msg_id: str, account_email: str | None = None) -> str:
+    """Build a direct Gmail deep link scoped to `account_email` via `authuser`."""
+    ref = quote(str(thread_or_msg_id or "").strip(), safe="")
+    if account_email and account_email.strip():
+        return f"https://mail.google.com/mail/?authuser={quote(account_email.strip(), safe='')}#all/{ref}"
+    return f"https://mail.google.com/mail/u/0/#all/{ref}"
+
+
+def build_gmail_search_url(query: str, account_email: str | None = None) -> str | None:
+    """Build a Gmail search deep link scoped to `account_email` for locating an event's email."""
+    cleaned = " ".join((query or "").strip().split())
+    if not cleaned or cleaned == "(No title)":
+        return None
+    encoded_q = quote(cleaned[:120], safe="")
+    if account_email and account_email.strip():
+        return f"https://mail.google.com/mail/?authuser={quote(account_email.strip(), safe='')}#search/{encoded_q}"
+    return f"https://mail.google.com/mail/u/0/#search/{encoded_q}"
+
+
+def _with_authuser(url: str, account_email: str | None) -> str:
+    if not account_email or not account_email.strip() or "authuser=" in url.lower():
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}authuser={quote(account_email.strip(), safe='')}"
+
+
+def _extract_event_email_link(ev: dict[str, Any], account_email: str | None) -> tuple[str | None, bool]:
+    """Return `(url, has_direct_email_link)` from Google Calendar metadata or Gmail search fallback."""
+    src_url = str((ev.get("source") or {}).get("url") or "").strip()
+    if src_url.lower().startswith("https://mail.google.com/"):
+        return _with_authuser(src_url, account_email), True
+    desc = str(ev.get("description") or "")
+    m = _GMAIL_LINK_RE.search(desc)
+    if m:
+        return _with_authuser(m.group(0).rstrip(".,;:"), account_email), True
+    title = str(ev.get("summary") or "").strip()
+    return build_gmail_search_url(title, account_email), False
 
 
 def _account_display_label(row: dict[str, Any]) -> str:
@@ -265,6 +307,8 @@ def get_connector_tools_for_user(
         "Use `connector__google__list_calendar_events` for live schedule questions and "
         "`connector__google__search_gmail` / `connector__google__read_gmail_message` for email lookups "
         "(pass optional `account` to narrow to 'personal', 'shared', or a specific email). "
+        "When referencing an email or calendar event that includes `gmail_url`, `email_url`, or `html_link`, "
+        "include a clickable markdown link so the user can open it directly. "
         "Creating a calendar event or Gmail draft will automatically prompt the user for confirmation."
     )
     return openai_tools, tool_map, prompt
@@ -328,6 +372,7 @@ def get_google_calendar_today(
             continue
 
         source_label = _account_display_label(row)
+        acct_email = row.get("account_email")
         for ev in items:
             start_obj = ev.get("start") or {}
             end_obj = ev.get("end") or {}
@@ -338,6 +383,8 @@ def get_google_calendar_today(
             if dedupe_key in seen_keys:
                 continue
             seen_keys.add(dedupe_key)
+            html_link = str(ev.get("htmlLink") or "").strip() or None
+            email_url, has_direct_email = _extract_event_email_link(ev, acct_email)
             out.append(
                 {
                     "id": ev.get("id") or "",
@@ -348,6 +395,10 @@ def get_google_calendar_today(
                     "all_day": bool(start_obj.get("date") and not start_obj.get("dateTime")),
                     "location": ev.get("location") or "",
                     "source": source_label,
+                    "account_email": acct_email,
+                    "html_link": html_link,
+                    "email_url": email_url,
+                    "has_direct_email": has_direct_email,
                 }
             )
     out.sort(key=lambda item: str(item.get("start") or ""))
@@ -439,6 +490,7 @@ def call_connector_tool(
             acct_email = row.get("account_email")
             acct_scope = str(row.get("scope") or "personal")
             for e in resp.json().get("items") or []:
+                email_url, has_direct_email = _extract_event_email_link(e, acct_email)
                 events.append(
                     {
                         "id": e.get("id"),
@@ -447,6 +499,9 @@ def call_connector_tool(
                         "end": (e.get("end") or {}).get("dateTime") or (e.get("end") or {}).get("date"),
                         "location": e.get("location"),
                         "description": (e.get("description") or "")[:300],
+                        "html_link": e.get("htmlLink"),
+                        "email_url": email_url,
+                        "has_direct_email": has_direct_email,
                         "account_email": acct_email,
                         "account_scope": acct_scope,
                     }
@@ -532,10 +587,12 @@ def call_connector_tool(
                 summaries.append(
                     {
                         "message_id": mid,
+                        "thread_id": m.get("threadId") or mid,
                         "subject": hdrs.get("subject", "(No subject)"),
                         "from": hdrs.get("from", ""),
                         "date": hdrs.get("date", ""),
                         "snippet": m.get("snippet", ""),
+                        "gmail_url": build_gmail_message_url(str(m.get("threadId") or mid), acct_email),
                         "account_email": acct_email,
                         "account_scope": acct_scope,
                     }
@@ -567,10 +624,12 @@ def call_connector_tool(
             return {
                 "ok": True,
                 "message_id": mid,
+                "thread_id": m.get("threadId") or mid,
                 "subject": hdrs.get("subject", ""),
                 "from": hdrs.get("from", ""),
                 "date": hdrs.get("date", ""),
                 "body": text[:6000],
+                "gmail_url": build_gmail_message_url(str(m.get("threadId") or mid), row.get("account_email")),
                 "account_email": row.get("account_email"),
             }
         return {"ok": False, "is_error": True, "error": f"Gmail read error ({last_status})"}

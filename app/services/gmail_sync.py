@@ -37,6 +37,7 @@ from app.services.connectors import (
     update_connector_sync_cursor,
     update_connector_sync_cursor_by_id,
 )
+from app.services.google_connector import build_gmail_message_url
 from app.services.ingest import ingest_note
 
 logger = logging.getLogger(__name__)
@@ -396,6 +397,10 @@ def _sync_gmail_for_token_pair(
             skip_reasons["empty_or_too_short"] = skip_reasons.get("empty_or_too_short", 0) + 1
             continue
 
+        gmail_url = build_gmail_message_url(
+            str(msg_json.get("threadId") or mid),
+            row.get("account_email"),
+        )
         note_text = f"Email from {sender}\nSubject: {subject}\nDate: {msg_date}\n\n{body_text}"
         res = ingest_note(
             NoteIngestRequest(
@@ -405,6 +410,7 @@ def _sync_gmail_for_token_pair(
                 owner_user=username,
                 external_source="gmail",
                 external_id=ext_id,
+                external_url=gmail_url,
             )
         )
         ingested += 1

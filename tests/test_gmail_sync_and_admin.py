@@ -281,3 +281,83 @@ def test_shared_google_oauth_state_and_multi_account_briefing_and_tools(monkeypa
     finally:
         get_settings.cache_clear()
         clear_settings_cache()
+
+
+def test_google_calendar_and_gmail_deep_links_extract_direct_and_fallback_urls():
+    from app.services.google_connector import (
+        CONNECTOR_SERVER_NAME,
+        build_gmail_message_url,
+        call_connector_tool,
+        get_google_calendar_today,
+    )
+
+    assert (
+        build_gmail_message_url("18f9abc", "family@example.com")
+        == "https://mail.google.com/mail/?authuser=family%40example.com#all/18f9abc"
+    )
+
+    cal_resp = MagicMock(status_code=200)
+    cal_resp.json.return_value = {
+        "items": [
+            {
+                "id": "flt1",
+                "summary": "Flight to Denver (UA 412)",
+                "start": {"dateTime": "2026-12-27T14:00:00Z"},
+                "htmlLink": "https://www.google.com/calendar/event?eid=flt1",
+                "source": {
+                    "title": "Gmail",
+                    "url": "https://mail.google.com/mail?extsrc=cal&plid=ACUX6D123",
+                },
+            },
+            {
+                "id": "dent1",
+                "summary": "Maya Dental Checkup",
+                "start": {"dateTime": "2026-12-27T17:00:00Z"},
+                "htmlLink": "https://www.google.com/calendar/event?eid=dent1",
+            },
+        ]
+    }
+    shared_pair = (
+        "tok-shared",
+        {"id": "2", "scope": "parents", "label": "Family", "account_email": "family@example.com"},
+    )
+    with (
+        patch("app.services.google_connector.get_valid_access_token", return_value=None),
+        patch("app.services.google_connector.get_shared_connector_tokens", return_value=[shared_pair]),
+        patch("app.services.google_connector.httpx.get", return_value=cal_resp),
+    ):
+        evs = get_google_calendar_today("Brett", user_circles=["household", "parents"])
+        assert len(evs) == 2
+        # Flight event from Gmail gets direct email link with authuser
+        assert evs[0]["has_direct_email"] is True
+        assert evs[0]["email_url"] == "https://mail.google.com/mail?extsrc=cal&plid=ACUX6D123&authuser=family%40example.com"
+        assert evs[0]["html_link"] == "https://www.google.com/calendar/event?eid=flt1"
+        # Regular calendar event gets authuser-scoped Gmail search fallback
+        assert evs[1]["has_direct_email"] is False
+        assert evs[1]["email_url"].startswith("https://mail.google.com/mail/?authuser=family%40example.com#search/")
+
+    # read_gmail_message returns thread-based gmail_url
+    gmail_resp = MagicMock(status_code=200)
+    gmail_resp.json.return_value = {
+        "id": "msg123",
+        "threadId": "thr456",
+        "payload": {
+            "mimeType": "text/plain",
+            "headers": [{"name": "Subject", "value": "United Flight Confirmation"}],
+            "body": {"data": "Q29uZmlybWF0aW9uIEFCQzEyMw=="},
+        },
+    }
+    with (
+        patch("app.services.google_connector.get_valid_access_token", return_value=None),
+        patch("app.services.google_connector.get_shared_connector_tokens", return_value=[shared_pair]),
+        patch("app.services.google_connector.httpx.get", return_value=gmail_resp),
+    ):
+        read_res = call_connector_tool(
+            server_name=CONNECTOR_SERVER_NAME,
+            tool_name="read_gmail_message",
+            arguments={"message_id": "msg123"},
+            current_user="Brett",
+            user_circles=["household", "parents"],
+        )
+        assert read_res["ok"] is True
+        assert read_res["gmail_url"] == "https://mail.google.com/mail/?authuser=family%40example.com#all/thr456"

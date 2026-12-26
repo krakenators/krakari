@@ -224,7 +224,10 @@ export interface CalendarEventBrief {
 	all_day?: boolean;
 	location?: string | null;
 	source?: string | null;
+	account_email?: string | null;
 	html_link?: string | null;
+	email_url?: string | null;
+	has_direct_email?: boolean;
 }
 
 export interface InsightsData {

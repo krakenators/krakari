@@ -8,7 +8,9 @@
 		ChevronUp,
 		Circle,
 		Clock,
+		ExternalLink,
 		Lock,
+		Mail,
 		RefreshCw,
 		ShoppingCart,
 		SlidersHorizontal,
@@ -19,7 +21,7 @@
 	import { api } from '$lib/api/client';
 	import type { InsightsData, PantryItem, TaskItem } from '$lib/api/types';
 	import { appState } from '$lib/stores/user.svelte';
-	import { formatRelativeDays, formatShortDate } from '$lib/utils/markdown';
+	import { formatRelativeDays, formatShortDate, safeHttpUrl } from '$lib/utils/markdown';
 
 	interface BriefingPrefs {
 		digest_enabled?: boolean;
@@ -284,13 +286,32 @@
 								</div>
 								<div class="grid gap-1.5 sm:grid-cols-2">
 									{#each calendarToday.slice(0, 4) as ev, idx (`${ev.title}-${ev.start}-${idx}`)}
+										{@const emailHref = safeHttpUrl(ev.email_url)}
+										{@const calHref = safeHttpUrl(ev.html_link)}
+										{@const primaryHref = ev.has_direct_email && emailHref ? emailHref : calHref || emailHref}
 										<div
 											class="flex min-w-0 items-start justify-between gap-2 rounded-xl border border-stone-200/70 bg-white/80 px-2.5 py-2 dark:border-stone-800 dark:bg-stone-900/50"
 										>
-											<div class="min-w-0">
-												<p class="truncate text-xs font-medium text-stone-900 dark:text-stone-100">
-													{ev.title}
-												</p>
+											<div class="min-w-0 flex-1">
+												{#if primaryHref}
+													<a
+														href={primaryHref}
+														target="_blank"
+														rel="noopener noreferrer"
+														title={ev.has_direct_email && emailHref
+															? 'Open source email in Gmail'
+															: calHref
+																? 'Open event in Google Calendar'
+																: 'Search related email in Gmail'}
+														class="block truncate text-xs font-medium text-stone-900 transition hover:text-sky-700 hover:underline dark:text-stone-100 dark:hover:text-sky-300"
+													>
+														{ev.title}
+													</a>
+												{:else}
+													<p class="truncate text-xs font-medium text-stone-900 dark:text-stone-100">
+														{ev.title}
+													</p>
+												{/if}
 												<p class="truncate text-[11px] text-stone-500 dark:text-stone-400">
 													{formatCalendarTime(ev.start, ev.all_day)}
 													{#if ev.location}
@@ -298,11 +319,45 @@
 													{/if}
 												</p>
 											</div>
-											{#if ev.source}
-												<span class="shrink-0 rounded-full bg-sky-100/80 px-2 py-0.5 text-[10px] font-medium text-sky-900 dark:bg-sky-500/20 dark:text-sky-300">
-													{ev.source}
-												</span>
-											{/if}
+											<div class="flex shrink-0 items-center gap-1">
+												{#if emailHref}
+													<a
+														href={emailHref}
+														target="_blank"
+														rel="noopener noreferrer"
+														title={ev.has_direct_email
+															? 'Open source email in Gmail'
+															: 'Find related email in Gmail'}
+														aria-label={ev.has_direct_email
+															? `Open email for ${ev.title} in Gmail`
+															: `Search Gmail for ${ev.title}`}
+														class="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium transition {ev.has_direct_email
+															? 'bg-amber-100/90 text-amber-900 hover:bg-amber-200/80 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/30'
+															: 'border border-stone-200/90 text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:border-stone-700 dark:text-stone-400 dark:hover:bg-stone-800'}"
+													>
+														<Mail class="h-3 w-3" />
+														{#if ev.has_direct_email}
+															<span>Email</span>
+														{/if}
+													</a>
+												{/if}
+												{#if calHref}
+													<a
+														href={calHref}
+														target="_blank"
+														rel="noopener noreferrer"
+														title="Open in Google Calendar"
+														aria-label={`Open ${ev.title} in Google Calendar`}
+														class="inline-flex items-center justify-center rounded-full border border-stone-200/90 p-1 text-stone-500 transition hover:bg-stone-100 hover:text-stone-800 dark:border-stone-700 dark:text-stone-400 dark:hover:bg-stone-800"
+													>
+														<ExternalLink class="h-2.5 w-2.5" />
+													</a>
+												{:else if ev.source}
+													<span class="max-w-28 truncate rounded-full bg-sky-100/80 px-2 py-0.5 text-[10px] font-medium text-sky-900 dark:bg-sky-500/20 dark:text-sky-300">
+														{ev.source}
+													</span>
+												{/if}
+											</div>
 										</div>
 									{/each}
 								</div>
