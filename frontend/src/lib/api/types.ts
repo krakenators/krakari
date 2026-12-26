@@ -526,3 +526,20 @@ export interface EntityDossier {
 	events: EventRecord[];
 	documents: DocumentSummary[];
 }
+
+export interface PIIShieldCategoryMeta {
+	id: string;
+	label: string;
+	description: string;
+	tokens: string[];
+	default_enabled: boolean;
+}
+
+export interface PIIShieldConfig {
+	enabled: boolean;
+	privacy_policy: string;
+	categories: Record<string, boolean>;
+	custom_terms: string[];
+	source: 'database' | 'default';
+	catalog: PIIShieldCategoryMeta[];
+}

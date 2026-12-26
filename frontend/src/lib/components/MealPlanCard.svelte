@@ -27,6 +27,23 @@
 	let addingMealIdx = $state<number | null>(null);
 	let addedMealIdxs = $state<Record<number, boolean>>({});
 	let savingRecipeIdx = $state<number | null>(null);
+
+	let uniqueWebSources = $derived.by(() => {
+		const grouped = new Map<string, { url: string; label: string; count: number }>();
+		for (const src of plan.web_sources || []) {
+			const sUrl = safeHttpUrl(src.url);
+			if (!sUrl) continue;
+			const label = sourceChipLabel(src);
+			const key = label.toLowerCase();
+			const existing = grouped.get(key);
+			if (existing) {
+				existing.count += 1;
+			} else {
+				grouped.set(key, { url: sUrl, label, count: 1 });
+			}
+		}
+		return Array.from(grouped.values()).slice(0, 6);
+	});
 	let savedRecipeIds = $state<Record<number, string>>({});
 
 	function domainLabel(url: string, fallback?: string | null): string {
@@ -337,25 +354,25 @@
 	</div>
 
 	<!-- Grounded Web Sources Footer (when present) -->
-	{#if (plan.web_sources?.length ?? 0) > 0}
+	{#if uniqueWebSources.length > 0}
 		<div class="border-t border-stone-200/70 pt-2 dark:border-stone-800">
 			<div class="mb-1 text-[10px] font-semibold uppercase tracking-wide text-stone-400">
 				Web Sources Checked
 			</div>
 			<div class="flex flex-wrap gap-1.5">
-				{#each (plan.web_sources || []).slice(0, 6) as src (src.url || src.title)}
-					{@const sUrl = safeHttpUrl(src.url)}
-					{#if sUrl}
-						<a
-							href={sUrl}
-							target="_blank"
-							rel="noopener noreferrer"
-							class="inline-flex items-center gap-1 rounded-full bg-stone-100 px-2 py-0.5 text-[10px] text-stone-600 transition hover:bg-stone-200 hover:text-stone-900 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
-						>
-							<ExternalLink class="h-2.5 w-2.5" />
-							<span class="max-w-44 truncate">{sourceChipLabel(src)}</span>
-						</a>
-					{/if}
+				{#each uniqueWebSources as src (src.label)}
+					<a
+						href={src.url}
+						target="_blank"
+						rel="noopener noreferrer"
+						class="inline-flex items-center gap-1 rounded-full bg-stone-100 px-2 py-0.5 text-[10px] text-stone-600 transition hover:bg-stone-200 hover:text-stone-900 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
+					>
+						<ExternalLink class="h-2.5 w-2.5" />
+						<span class="max-w-44 truncate">{src.label}</span>
+						{#if src.count > 1}
+							<span class="text-stone-400 dark:text-stone-500">×{src.count}</span>
+						{/if}
+					</a>
 				{/each}
 			</div>
 		</div>

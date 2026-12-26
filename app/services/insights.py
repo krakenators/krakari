@@ -142,7 +142,7 @@ def _collect_upcoming_insights(
                 {
                     "kind": "upcoming_event",
                     "title": row["title"],
-                    "subtitle": row["provider_or_location"] or row["category"],
+                    "subtitle": row["provider_or_location"] or (row["category"] or "").replace("_", " ").title(),
                     "due_date": row["event_date"].isoformat(),
                     "days_until": days_away,
                     "entity": (row["entities"] or row["people"] or [None])[0],

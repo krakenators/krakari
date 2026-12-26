@@ -20,8 +20,11 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -31,8 +34,169 @@ from cryptography.fernet import Fernet
 
 from app.config import get_settings
 from app.db import get_conn, is_pool_initialized
+from app.services.app_settings import decrypt_secret, set_app_setting
 
 logger = logging.getLogger(__name__)
+
+KEY_PII_SHIELD_CONFIG = "pii_shield_config"
+_PII_CFG_TTL_SECONDS = 15.0
+_PII_CFG_LOCK = threading.Lock()
+_PII_CFG_CACHE: tuple[float, dict[str, Any] | None] | None = None
+
+PII_CATEGORY_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": "financial_ids",
+        "label": "Financial & Tax IDs",
+        "description": "SSNs, EINs, ITINs, Luhn-validated payment cards, ABA bank routing numbers, account numbers, and IBANs.",
+        "tokens": ["[SSN_1]", "[EIN_1]", "[CARD_1]", "[ROUTING_1]", "[ACCT_1]", "[IBAN_1]", "[ITIN_1]"],
+        "default_enabled": True,
+    },
+    {
+        "id": "government_ids",
+        "label": "Government IDs",
+        "description": "Labeled passport numbers and driver's license numbers.",
+        "tokens": ["[PASSPORT_1]", "[DL_1]"],
+        "default_enabled": True,
+    },
+    {
+        "id": "street_addresses",
+        "label": "Street Addresses",
+        "description": "US street addresses (restored locally in replies; prevents cloud LLMs from doing geographic distance reasoning).",
+        "tokens": ["[ADDR_1]"],
+        "default_enabled": True,
+    },
+    {
+        "id": "dates_of_birth",
+        "label": "Dates of Birth",
+        "description": "Explicitly labeled birth dates (DOB / Date of Birth / Birthdate) without affecting normal appointment dates.",
+        "tokens": ["[DOB_1]"],
+        "default_enabled": True,
+    },
+    {
+        "id": "phone_numbers",
+        "label": "Phone Numbers (Strict)",
+        "description": "Masks all US phone numbers before cloud calls — includes clinic and contractor numbers until locally restored.",
+        "tokens": ["[PHONE_1]"],
+        "default_enabled": False,
+    },
+    {
+        "id": "email_addresses",
+        "label": "Email Addresses (Strict)",
+        "description": "Masks all email addresses before cloud calls — includes sender and provider addresses until locally restored.",
+        "tokens": ["[EMAIL_1]"],
+        "default_enabled": False,
+    },
+]
+
+DEFAULT_PII_CATEGORIES: dict[str, bool] = {
+    item["id"]: bool(item["default_enabled"]) for item in PII_CATEGORY_CATALOG
+}
+
+
+def clear_pii_config_cache() -> None:
+    """Clear the short-lived PII Shield DB config cache."""
+    global _PII_CFG_CACHE
+    with _PII_CFG_LOCK:
+        _PII_CFG_CACHE = None
+
+
+def _load_db_pii_config() -> dict[str, Any] | None:
+    """Read `pii_shield_config` from Postgres with a short TTL so API and Worker pods stay in sync."""
+    global _PII_CFG_CACHE
+    if not is_pool_initialized():
+        return None
+    now = time.monotonic()
+    with _PII_CFG_LOCK:
+        if _PII_CFG_CACHE is not None and (now - _PII_CFG_CACHE[0]) < _PII_CFG_TTL_SECONDS:
+            return _PII_CFG_CACHE[1]
+    parsed: dict[str, Any] | None = None
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT value, encrypted FROM app_settings WHERE key = %s",
+                (KEY_PII_SHIELD_CONFIG,),
+            ).fetchone()
+        if row:
+            raw = decrypt_secret(row["value"]) if row["encrypted"] else str(row["value"])
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                parsed = data
+    except Exception:
+        logger.debug("Skipping DB pii_shield_config lookup (table/DB unavailable)", exc_info=True)
+        return None
+    with _PII_CFG_LOCK:
+        _PII_CFG_CACHE = (now, parsed)
+    return parsed
+
+
+def _normalize_custom_terms(raw_terms: Any) -> list[str]:
+    if not isinstance(raw_terms, list):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_terms:
+        term = str(item or "").strip()
+        if len(term) < 3 or len(term) > 120:
+            continue
+        key = term.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(term)
+        if len(cleaned) >= 50:
+            break
+    return cleaned
+
+
+def get_effective_pii_config() -> dict[str, Any]:
+    """Return active PII Shield categories, custom protected terms, and catalog metadata."""
+    settings = get_settings()
+    db_cfg = _load_db_pii_config()
+    categories = dict(DEFAULT_PII_CATEGORIES)
+    custom_terms: list[str] = []
+    source = "default"
+    if db_cfg:
+        source = "database"
+        raw_cats = db_cfg.get("categories")
+        if isinstance(raw_cats, dict):
+            for key in DEFAULT_PII_CATEGORIES:
+                if key in raw_cats:
+                    categories[key] = bool(raw_cats[key])
+        custom_terms = _normalize_custom_terms(db_cfg.get("custom_terms"))
+    return {
+        "enabled": bool(settings.pii_shield_enabled),
+        "privacy_policy": (settings.pii_privacy_policy or "tokenized_cloud").strip().lower(),
+        "categories": categories,
+        "custom_terms": custom_terms,
+        "source": source,
+        "catalog": PII_CATEGORY_CATALOG,
+    }
+
+
+def save_pii_shield_config(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate and persist Admin PII Shield category toggles and encrypted custom terms."""
+    categories = dict(DEFAULT_PII_CATEGORIES)
+    raw_cats = payload.get("categories")
+    if isinstance(raw_cats, dict):
+        unknown = [k for k in raw_cats if k not in DEFAULT_PII_CATEGORIES]
+        if unknown:
+            raise ValueError(f"Unknown PII category keys: {', '.join(unknown)}")
+        for key in DEFAULT_PII_CATEGORIES:
+            if key in raw_cats:
+                categories[key] = bool(raw_cats[key])
+    custom_terms = _normalize_custom_terms(payload.get("custom_terms"))
+    stored = {"categories": categories, "custom_terms": custom_terms}
+    set_app_setting(KEY_PII_SHIELD_CONFIG, json.dumps(stored), encrypted=True)
+    clear_pii_config_cache()
+    return get_effective_pii_config()
+
+
+def reset_pii_shield_config() -> dict[str, Any]:
+    """Delete custom DB PII Shield config so Krakari reverts to defaults."""
+    with get_conn() as conn:
+        conn.execute("DELETE FROM app_settings WHERE key = %s", (KEY_PII_SHIELD_CONFIG,))
+        conn.commit()
+    clear_pii_config_cache()
+    return get_effective_pii_config()
 
 
 class PrivacyPolicyBlockedError(RuntimeError):
@@ -142,6 +306,102 @@ _ITIN_LABELED_RE = re.compile(
 _PASSPORT_LABELED_RE = re.compile(
     r"(?i)\bpassport(?:\s+(?:number|no\.?|#))(?:\s+is)?\s*[:#=-]?\s*([A-Z0-9]{6,9})\b"
 )
+# Contextual Driver's License Number (strictly labeled, >=4 digits verified in callback)
+_DL_LABELED_RE = re.compile(
+    r"(?i)\b(?:driver'?s?\s+licen[cs]e|dl)(?:\s+(?:number|no\.?|#))?(?:\s+is)?\s*[:#=-]?\s*"
+    r"([A-Z0-9][A-Z0-9-]{4,17})\b"
+)
+# Contextual Date of Birth (strictly labeled so regular event/due dates remain untouched)
+_DOB_LABELED_RE = re.compile(
+    r"(?i)\b(?:dob|date\s+of\s+birth|birth\s*date)(?:\s+is)?\s*[:#=-]?\s*"
+    r"(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|"
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"\.?\s+\d{1,2},?\s+\d{4})\b"
+)
+# US Street Address (number + street name + street suffix + optional post-directional / unit / city, ST ZIP)
+_STREET_SUFFIX_PATTERN = (
+    r"(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Boulevard|Blvd\.?|Drive|Dr\.?|Lane|Ln\.?|"
+    r"Court|Ct\.?|Way|Place|Pl\.?|Circle|Cir\.?|Terrace|Ter\.?|Trail|Trl\.?|"
+    r"Parkway|Pkwy\.?|Highway|Hwy\.?|Turnpike|Tpke\.?|Loop|Plaza|Square|Sq\.?)"
+)
+_ADDR_STOP_WORDS_RE = (
+    r"(?:and|or|for|with|from|that|this|the|at|on|by|to|of|in|is|was|are|were|"
+    r"per|each|off|sale|total|call|cost|visit|items|days|hours|minutes|mins|"
+    r"miles|feet|lbs?|oz|cups?|tbsp|tsp|grams?|ml|kg|mg|dollars?|paid|due|order|invoice|item)"
+)
+_STREET_WORD_RE = rf"(?!\d+\b)(?!{_ADDR_STOP_WORDS_RE}\b)[A-Za-z0-9][A-Za-z0-9'.-]*"
+_STREET_ADDR_RE = re.compile(
+    rf"(?i)\b(?P<num>\d{{1,6}}[A-Za-z]?)\s+"
+    rf"(?P<name>(?:(?:North|South|East|West|NE|NW|SE|SW|[NSEW]\.?)\s+)?(?:{_STREET_WORD_RE}\s+){{1,4}})"
+    rf"(?P<suffix>{_STREET_SUFFIX_PATTERN})(?![A-Za-z0-9])"
+    rf"(?:\s+(?:NE|NW|SE|SW|[NSEW]\.?)\b)?"
+    rf"(?:,?\s*(?:Apt\.?|Apartment|Unit|Ste\.?|Suite|Bldg\.?|Building|#)\s*[A-Za-z0-9-]+)?"
+    rf"(?P<csz>,\s*[A-Za-z][A-Za-z .'-]{{1,30}},\s*[A-Za-z]{{2}}(?:\s+\d{{5}}(?:-\d{{4}})?)?)?"
+)
+_ADDR_STOP_WORDS = frozenset(
+    {
+        "and",
+        "or",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "the",
+        "at",
+        "on",
+        "by",
+        "to",
+        "of",
+        "in",
+        "is",
+        "was",
+        "are",
+        "were",
+        "per",
+        "each",
+        "off",
+        "sale",
+        "total",
+        "call",
+        "cost",
+        "visit",
+        "items",
+        "days",
+        "hours",
+        "minutes",
+        "mins",
+        "miles",
+        "feet",
+        "lb",
+        "lbs",
+        "oz",
+        "cups",
+        "cup",
+        "tbsp",
+        "tsp",
+        "grams",
+        "ml",
+        "kg",
+        "mg",
+        "dollars",
+        "paid",
+        "due",
+        "order",
+        "invoice",
+        "item",
+    }
+)
+_AMBIGUOUS_YEAR_SUFFIXES = frozenset({"way", "place", "pl", "court", "ct", "drive", "dr", "circle", "cir", "loop", "square", "sq"})
+# Opt-in US/North American Phone Numbers
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+?1[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)"
+)
+# Opt-in Email Addresses
+_EMAIL_RE = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+)
 # IBAN candidate (validated strictly with ISO 13616 mod-97)
 _IBAN_CANDIDATE_RE = re.compile(
     r"\b[A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{4}){2,7}(?:[\s-]?[A-Z0-9]{1,4})?\b"
@@ -149,9 +409,10 @@ _IBAN_CANDIDATE_RE = re.compile(
 
 PII_PLACEHOLDER_SYSTEM_NOTE = (
     "Privacy Shield note: Tokens such as [SSN_1], [EIN_1], [ROUTING_1], [ACCT_1], [CARD_1], [IBAN_1], "
-    "[ITIN_1], or [PASSPORT_1] represent real locally stored values that are automatically restored "
-    "locally before display or saving. Echo them verbatim when answering or calling local tools, "
-    "and do not tell the user that the record is redacted or contains placeholders."
+    "[ITIN_1], [PASSPORT_1], [DL_1], [ADDR_1], [DOB_1], [PHONE_1], [EMAIL_1], or [SECRET_1] represent "
+    "real locally stored values that are automatically restored locally before display or saving. "
+    "Echo them verbatim when answering or calling local tools, and do not tell the user that the record "
+    "is redacted or contains placeholders."
 )
 _MAX_PLACEHOLDER_LEN = 28
 
@@ -272,98 +533,188 @@ def redact_text(
     token_map: PIITokenMap | None = None,
     *,
     domain: str = "household",
+    categories: dict[str, bool] | None = None,
+    custom_terms: list[str] | None = None,
 ) -> tuple[str, PIITokenMap]:
     """Replace sensitive Stage 1 PII identifiers in `text` with consistent placeholders."""
     tmap = token_map if token_map is not None else PIITokenMap()
     if not text:
         return text, tmap
 
+    if categories is None or custom_terms is None:
+        eff = get_effective_pii_config()
+        active_cats = eff["categories"] if categories is None else {**DEFAULT_PII_CATEGORIES, **categories}
+        active_terms = eff["custom_terms"] if custom_terms is None else _normalize_custom_terms(custom_terms)
+    else:
+        active_cats = {**DEFAULT_PII_CATEGORIES, **categories}
+        active_terms = _normalize_custom_terms(custom_terms)
+
     out = text
 
-    # 1. Contextual SSN (e.g. "SSN: 123456789" or "SSN: 123-45-6789")
-    def _sub_ssn_labeled(m: re.Match[str]) -> str:
-        val = m.group(1)
-        ph = tmap.token_for("SSN", val, domain=domain)
-        start, end = m.span(1)
-        base = m.start(0)
-        return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
+    if active_cats.get("financial_ids", True):
+        # 1. Contextual SSN (e.g. "SSN: 123456789" or "SSN: 123-45-6789")
+        def _sub_ssn_labeled(m: re.Match[str]) -> str:
+            val = m.group(1)
+            ph = tmap.token_for("SSN", val, domain=domain)
+            start, end = m.span(1)
+            base = m.start(0)
+            return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
 
-    out = _SSN_LABELED_RE.sub(_sub_ssn_labeled, out)
+        out = _SSN_LABELED_RE.sub(_sub_ssn_labeled, out)
 
-    # 2. Standalone hyphenated SSN
-    out = _SSN_HYPHEN_RE.sub(lambda m: tmap.token_for("SSN", m.group(0), domain=domain), out)
+        # 2. Standalone hyphenated SSN
+        out = _SSN_HYPHEN_RE.sub(lambda m: tmap.token_for("SSN", m.group(0), domain=domain), out)
 
-    # 3. Contextual EIN / Tax ID
-    def _sub_ein(m: re.Match[str]) -> str:
-        val = m.group(1)
-        ph = tmap.token_for("EIN", val, domain=domain)
-        start, end = m.span(1)
-        base = m.start(0)
-        return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
+        # 3. Contextual EIN / Tax ID
+        def _sub_ein(m: re.Match[str]) -> str:
+            val = m.group(1)
+            ph = tmap.token_for("EIN", val, domain=domain)
+            start, end = m.span(1)
+            base = m.start(0)
+            return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
 
-    out = _EIN_LABELED_RE.sub(_sub_ein, out)
+        out = _EIN_LABELED_RE.sub(_sub_ein, out)
 
-    # 4. Contextual US Routing Number (ABA checksum)
-    def _sub_routing(m: re.Match[str]) -> str:
-        val = m.group(1)
-        if not _aba_routing_valid(val):
-            return m.group(0)
-        ph = tmap.token_for("ROUTING", val, normalized=val, domain=domain)
-        start, end = m.span(1)
-        base = m.start(0)
-        return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
+        # 4. Contextual US Routing Number (ABA checksum)
+        def _sub_routing(m: re.Match[str]) -> str:
+            val = m.group(1)
+            if not _aba_routing_valid(val):
+                return m.group(0)
+            ph = tmap.token_for("ROUTING", val, normalized=val, domain=domain)
+            start, end = m.span(1)
+            base = m.start(0)
+            return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
 
-    out = _ROUTING_LABELED_RE.sub(_sub_routing, out)
+        out = _ROUTING_LABELED_RE.sub(_sub_routing, out)
 
-    # 5. Contextual Bank Account Number
-    def _sub_acct(m: re.Match[str]) -> str:
-        val = m.group(1)
-        ph = tmap.token_for("ACCT", val, normalized=val, domain=domain)
-        start, end = m.span(1)
-        base = m.start(0)
-        return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
+        # 5. Contextual Bank Account Number
+        def _sub_acct(m: re.Match[str]) -> str:
+            val = m.group(1)
+            ph = tmap.token_for("ACCT", val, normalized=val, domain=domain)
+            start, end = m.span(1)
+            base = m.start(0)
+            return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
 
-    out = _ACCT_LABELED_RE.sub(_sub_acct, out)
+        out = _ACCT_LABELED_RE.sub(_sub_acct, out)
 
-    # 6. IBAN (ISO 13616 mod-97 checksum)
-    def _sub_iban(m: re.Match[str]) -> str:
-        val = m.group(0)
-        if not _iban_mod97_valid(val):
-            return val
-        return tmap.token_for("IBAN", val, normalized=re.sub(r"[\s-]", "", val).upper(), domain=domain)
+        # 6. IBAN (ISO 13616 mod-97 checksum)
+        def _sub_iban(m: re.Match[str]) -> str:
+            val = m.group(0)
+            if not _iban_mod97_valid(val):
+                return val
+            return tmap.token_for("IBAN", val, normalized=re.sub(r"[\s-]", "", val).upper(), domain=domain)
 
-    out = _IBAN_CANDIDATE_RE.sub(_sub_iban, out)
+        out = _IBAN_CANDIDATE_RE.sub(_sub_iban, out)
 
-    # 7. Contextual ITIN & Passport Number
-    def _sub_itin(m: re.Match[str]) -> str:
-        val = m.group(1)
-        ph = tmap.token_for("ITIN", val, domain=domain)
-        start, end = m.span(1)
-        base = m.start(0)
-        return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
+        # 7. Contextual ITIN
+        def _sub_itin(m: re.Match[str]) -> str:
+            val = m.group(1)
+            ph = tmap.token_for("ITIN", val, domain=domain)
+            start, end = m.span(1)
+            base = m.start(0)
+            return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
 
-    out = _ITIN_LABELED_RE.sub(_sub_itin, out)
+        out = _ITIN_LABELED_RE.sub(_sub_itin, out)
 
-    def _sub_passport(m: re.Match[str]) -> str:
-        val = m.group(1)
-        if sum(ch.isdigit() for ch in val) < 5:
-            return m.group(0)
-        ph = tmap.token_for("PASSPORT", val, normalized=val.upper(), domain=domain)
-        start, end = m.span(1)
-        base = m.start(0)
-        return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
+        # 8. Payment Card Numbers (strict Luhn checksum)
+        def _sub_card(m: re.Match[str]) -> str:
+            val = m.group(0)
+            digits = re.sub(r"[\s-]", "", val)
+            if not _luhn_valid(digits):
+                return val
+            return tmap.token_for("CARD", val, normalized=digits, domain=domain)
 
-    out = _PASSPORT_LABELED_RE.sub(_sub_passport, out)
+        out = _CARD_CANDIDATE_RE.sub(_sub_card, out)
 
-    # 8. Payment Card Numbers (strict Luhn checksum)
-    def _sub_card(m: re.Match[str]) -> str:
-        val = m.group(0)
-        digits = re.sub(r"[\s-]", "", val)
-        if not _luhn_valid(digits):
-            return val
-        return tmap.token_for("CARD", val, normalized=digits, domain=domain)
+    if active_cats.get("government_ids", True):
+        # 9. Contextual Passport Number & Driver's License Number
+        def _sub_passport(m: re.Match[str]) -> str:
+            val = m.group(1)
+            if sum(ch.isdigit() for ch in val) < 5:
+                return m.group(0)
+            ph = tmap.token_for("PASSPORT", val, normalized=val.upper(), domain=domain)
+            start, end = m.span(1)
+            base = m.start(0)
+            return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
 
-    out = _CARD_CANDIDATE_RE.sub(_sub_card, out)
+        out = _PASSPORT_LABELED_RE.sub(_sub_passport, out)
+
+        def _sub_dl(m: re.Match[str]) -> str:
+            val = m.group(1)
+            if sum(ch.isdigit() for ch in val) < 4:
+                return m.group(0)
+            ph = tmap.token_for("DL", val, normalized=re.sub(r"[\s-]", "", val).upper(), domain=domain)
+            start, end = m.span(1)
+            base = m.start(0)
+            return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
+
+        out = _DL_LABELED_RE.sub(_sub_dl, out)
+
+    # 10. Admin-configured Custom Protected Terms (longest first so phrases match before sub-phrases)
+    if active_terms:
+        for term in sorted(active_terms, key=len, reverse=True):
+            prefix = r"(?<!\w)" if term[0].isalnum() or term[0] == "_" else ""
+            suffix = r"(?!\w)" if term[-1].isalnum() or term[-1] == "_" else ""
+            pat = re.compile(rf"(?i){prefix}{re.escape(term)}{suffix}")
+            out = pat.sub(
+                lambda m: tmap.token_for("SECRET", m.group(0), normalized=m.group(0).strip().lower(), domain=domain),
+                out,
+            )
+
+    if active_cats.get("dates_of_birth", True):
+        # 11. Labeled Date of Birth
+        def _sub_dob(m: re.Match[str]) -> str:
+            val = m.group(1)
+            ph = tmap.token_for("DOB", val, normalized=re.sub(r"\s+", " ", val.strip().lower()), domain=domain)
+            start, end = m.span(1)
+            base = m.start(0)
+            return m.group(0)[: start - base] + ph + m.group(0)[end - base :]
+
+        out = _DOB_LABELED_RE.sub(_sub_dob, out)
+
+    if active_cats.get("street_addresses", True):
+        # 12. US Street Addresses (with strict guards against doctor titles, years, and measurements)
+        def _sub_addr(m: re.Match[str]) -> str:
+            val = m.group(0).strip()
+            name_tokens = [tok.strip(".,'").lower() for tok in m.group("name").split() if tok.strip(".,'")]
+            if not name_tokens:
+                return m.group(0)
+            if any(tok in _ADDR_STOP_WORDS for tok in name_tokens):
+                return m.group(0)
+            suffix_clean = m.group("suffix").rstrip(".").lower()
+            has_csz = bool(m.group("csz"))
+            num_str = m.group("num")
+            if suffix_clean == "dr" and not has_csz:
+                # Guard against "100 Dr. Ortiz" where Dr. is a title followed by a person's name
+                trailing = out[m.end() : m.end() + 24]
+                if re.match(r"^\s+[A-Z][a-z]+", trailing):
+                    return m.group(0)
+            if num_str.isdigit() and 1900 <= int(num_str) <= 2099 and not has_csz:
+                if suffix_clean in _AMBIGUOUS_YEAR_SUFFIXES and len(name_tokens) == 1:
+                    return m.group(0)
+            return tmap.token_for("ADDR", val, normalized=re.sub(r"[\s,.-]+", " ", val.lower()).strip(), domain=domain)
+
+        out = _STREET_ADDR_RE.sub(_sub_addr, out)
+
+    if active_cats.get("phone_numbers", False):
+        # 13. Opt-in Phone Numbers
+        def _sub_phone(m: re.Match[str]) -> str:
+            val = m.group(0)
+            digits = re.sub(r"\D", "", val)
+            if len(digits) == 11 and digits.startswith("1"):
+                digits = digits[1:]
+            if len(digits) != 10:
+                return val
+            return tmap.token_for("PHONE", val, normalized=digits, domain=domain)
+
+        out = _PHONE_RE.sub(_sub_phone, out)
+
+    if active_cats.get("email_addresses", False):
+        # 14. Opt-in Email Addresses
+        out = _EMAIL_RE.sub(
+            lambda m: tmap.token_for("EMAIL", m.group(0), normalized=m.group(0).lower(), domain=domain),
+            out,
+        )
 
     return out, tmap
 
