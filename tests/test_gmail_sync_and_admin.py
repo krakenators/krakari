@@ -361,3 +361,141 @@ def test_google_calendar_and_gmail_deep_links_extract_direct_and_fallback_urls()
         )
         assert read_res["ok"] is True
         assert read_res["gmail_url"] == "https://mail.google.com/mail/?authuser=family%40example.com#all/thr456"
+
+
+def test_in_app_email_lookup_extracts_flight_query_and_returns_plain_text_only():
+    import base64
+    from app.services.google_connector import (
+        _build_event_email_query,
+        lookup_gmail_for_user,
+        read_gmail_message_for_user,
+    )
+
+    assert _build_event_email_query({"summary": "Flight to Washington, DC (DL 1872)"}) == '"DL 1872" OR DL1872'
+    assert (
+        _build_event_email_query(
+            {"summary": "Hotel check-in", "description": "Confirmation: AB12CD3\nCheck-in 3pm"}
+        )
+        == "AB12CD3"
+    )
+    assert _build_event_email_query({"summary": "Stay at Grand Hotel"}) == "Grand Hotel"
+
+    html_payload = (
+        "<html><head><style>.x{color:red}</style><script>alert(1)</script></head>"
+        '<body><p onclick="evil()">Flight DL 1872 confirmed</p>'
+        '<a href="javascript:alert(2)">Bad</a>'
+        '<a href="https://delta.com/checkin">Check in</a></body></html>'
+    )
+    b64_html = base64.urlsafe_b64encode(html_payload.encode("utf-8")).decode("ascii")
+
+    list_resp = MagicMock(status_code=200)
+    list_resp.json.return_value = {"messages": [{"id": "msg_flight_1"}]}
+
+    meta_resp = MagicMock(status_code=200)
+    meta_resp.json.return_value = {
+        "id": "msg_flight_1",
+        "threadId": "thr_flight_1",
+        "snippet": "Your Delta flight DL 1872 &amp; itinerary",
+        "payload": {
+            "headers": [
+                {"name": "Subject", "value": "Your Delta Flight Receipt (DL 1872)"},
+                {"name": "From", "value": "Delta Air Lines <no-reply@delta.com>"},
+                {"name": "Date", "value": "Mon, 26 Dec 2026 10:00:00 -0500"},
+            ]
+        },
+    }
+
+    full_resp = MagicMock(status_code=200)
+    full_resp.json.return_value = {
+        "id": "msg_flight_1",
+        "threadId": "thr_flight_1",
+        "snippet": "Your Delta flight DL 1872 &amp; itinerary",
+        "payload": {
+            "mimeType": "multipart/mixed",
+            "headers": [
+                {"name": "Subject", "value": "Your Delta Flight Receipt (DL 1872)"},
+                {"name": "From", "value": "Delta Air Lines <no-reply@delta.com>"},
+                {"name": "To", "value": "family@example.com"},
+                {"name": "Date", "value": "Mon, 26 Dec 2026 10:00:00 -0500"},
+            ],
+            "parts": [
+                {"mimeType": "text/html", "body": {"data": b64_html}},
+                {"mimeType": "application/pdf", "filename": "itinerary.pdf", "body": {"size": 24576}},
+            ],
+        },
+    }
+
+    shared_pair = (
+        "tok-shared",
+        {"id": "c-s", "scope": "household", "label": "Family Email", "account_email": "family@example.com"},
+    )
+
+    with (
+        patch("app.services.google_connector.get_valid_access_token", return_value=None),
+        patch("app.services.google_connector.get_shared_connector_tokens", return_value=[shared_pair]),
+        patch("app.services.google_connector.httpx.get", side_effect=[list_resp, meta_resp, full_resp]),
+    ):
+        res = lookup_gmail_for_user(
+            "Anusha",
+            query='"DL 1872" OR DL1872',
+            account="family@example.com",
+            user_circles=["household", "parents"],
+        )
+
+    assert res["ok"] is True
+    assert len(res["matches"]) == 1
+    active = res["active_message"]
+    assert active is not None
+    assert active["subject"] == "Your Delta Flight Receipt (DL 1872)"
+    assert active["snippet"] == "Your Delta flight DL 1872 & itinerary"
+    assert "Flight DL 1872 confirmed" in active["body_text"]
+    assert "alert(1)" not in active["body_text"]
+    assert "<script>" not in active["body_text"]
+    assert "body_html" not in active
+    assert active["attachments"] == [{"filename": "itinerary.pdf", "mime_type": "application/pdf", "size": 24576}]
+
+    # Rejects invalid message IDs (path traversal guard)
+    bad = read_gmail_message_for_user("Anusha", message_id="../etc/passwd", user_circles=["household"])
+    assert bad["ok"] is False
+
+
+def test_google_email_viewer_routes_enforce_auth_and_return_payload():
+    from fastapi import Response
+    from app.auth import UserContext
+    from app.routers.connectors import api_lookup_google_email, api_read_google_email
+
+    user = UserContext(username="Anusha", circles=["household", "parents"])
+    fake_lookup = {
+        "ok": True,
+        "query_used": '"DL 1872" OR DL1872',
+        "account_email": "family@example.com",
+        "matches": [],
+        "active_message": None,
+    }
+    resp = Response()
+    with patch("app.routers.connectors.lookup_gmail_for_user", return_value=fake_lookup) as mock_lookup:
+        out = api_lookup_google_email(
+            response=resp,
+            q='"DL 1872" OR DL1872',
+            fallback_q="Flight to Washington, DC",
+            account="family@example.com",
+            max_results=5,
+            user=user,
+        )
+        assert out == fake_lookup
+        assert resp.headers.get("cache-control") == "no-store"
+        mock_lookup.assert_called_once_with(
+            "Anusha",
+            query='"DL 1872" OR DL1872',
+            fallback_query="Flight to Washington, DC",
+            account="family@example.com",
+            max_results=5,
+            user_circles=["household", "parents"],
+        )
+
+    read_resp = Response()
+    with patch("app.routers.connectors.read_gmail_message_for_user", return_value={"ok": False, "error": "Email not found."}):
+        with pytest.raises(HTTPException) as exc:
+            api_read_google_email(message_id="missing123", response=read_resp, account=None, user=user)
+        assert exc.value.status_code == 404
+        assert read_resp.headers.get("cache-control") == "no-store"

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 
 from pydantic import BaseModel
@@ -25,6 +25,7 @@ from app.services.connectors import (
     update_connector_config_by_id,
 )
 from app.services.gmail_sync import sync_gmail_for_connector, sync_gmail_for_user
+from app.services.google_connector import lookup_gmail_for_user, read_gmail_message_for_user
 
 router = APIRouter(prefix="/api/connectors", tags=["connectors"])
 admin_router = APIRouter(prefix="/api/admin/connectors", tags=["admin-connectors"])
@@ -65,6 +66,45 @@ def api_list_shared_connectors(
     user: UserContext = Depends(get_user_context),
 ) -> list[dict[str, Any]]:
     return list_shared_connectors_for_user(user.username, user_circles=user.circles)
+
+
+@router.get("/google/emails/lookup")
+def api_lookup_google_email(
+    response: Response,
+    q: str = Query(..., min_length=1, max_length=200),
+    fallback_q: str | None = Query(default=None, max_length=200),
+    account: str | None = Query(default=None, max_length=160),
+    max_results: int = Query(default=5, ge=1, le=8),
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return lookup_gmail_for_user(
+        user.username,
+        query=q,
+        fallback_query=fallback_q,
+        account=account,
+        max_results=max_results,
+        user_circles=user.circles,
+    )
+
+
+@router.get("/google/emails/{message_id}")
+def api_read_google_email(
+    message_id: str,
+    response: Response,
+    account: str | None = Query(default=None, max_length=160),
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    res = read_gmail_message_for_user(
+        user.username,
+        message_id=message_id,
+        account=account,
+        user_circles=user.circles,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error") or "Email not found.")
+    return res
 
 
 @router.get("/{provider}/connect")

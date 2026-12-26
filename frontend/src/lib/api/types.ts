@@ -228,6 +228,41 @@ export interface CalendarEventBrief {
 	html_link?: string | null;
 	email_url?: string | null;
 	has_direct_email?: boolean;
+	email_query?: string | null;
+}
+
+export interface GmailAttachmentBrief {
+	filename: string;
+	mime_type: string;
+	size: number;
+}
+
+export interface GmailMessageSummary {
+	message_id: string;
+	thread_id: string;
+	subject: string;
+	from: string;
+	to?: string;
+	date: string;
+	snippet: string;
+	gmail_url: string;
+	account_email?: string | null;
+	account_scope?: string;
+	account_label?: string;
+}
+
+export interface GmailMessageDetail extends GmailMessageSummary {
+	body_text: string;
+	attachments?: GmailAttachmentBrief[];
+}
+
+export interface GmailLookupResponse {
+	ok: boolean;
+	query_used?: string;
+	account_email?: string | null;
+	matches: GmailMessageSummary[];
+	active_message: GmailMessageDetail | null;
+	error?: string;
 }
 
 export interface InsightsData {

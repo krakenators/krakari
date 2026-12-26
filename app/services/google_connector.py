@@ -9,6 +9,7 @@ Exposes live per-user tools using `DiscoveredMCPTool` so they plug seamlessly in
 from __future__ import annotations
 
 import base64
+import html as _html
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone
@@ -37,6 +38,72 @@ _ACCOUNT_PARAM_DESC = (
     "Omit on read tools to query all connected personal and shared household accounts."
 )
 _GMAIL_LINK_RE = re.compile(r"https://mail\.google\.com/[^\s<>\"')]+", re.IGNORECASE)
+_FLIGHT_PAREN_RE = re.compile(r"\(([A-Z0-9]{2}\s?\d{2,4})\)")
+_CONFIRMATION_RE = re.compile(
+    r"(?:confirmation|record\s+locator|booking\s+(?:ref|code|number)|reservation\s+(?:code|number|#))[:#\s-]{1,8}([A-Z0-9]{5,8})\b",
+    re.IGNORECASE,
+)
+_MSG_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
+_STRIP_BLOCK_TAGS_RE = re.compile(r"<(script|style|head|noscript|iframe|object|embed)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_BLOCK_BREAK_RE = re.compile(r"</?(?:br|p|div|tr|li|h[1-6]|section|article|header|footer|table)\b[^>]*>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _build_event_email_query(ev: dict[str, Any]) -> str | None:
+    """Derive a high-precision Gmail search query for a Google Calendar event."""
+    title = " ".join(str(ev.get("summary") or "").strip().split())
+    desc = str(ev.get("description") or "")
+    m_flight = _FLIGHT_PAREN_RE.search(title)
+    if m_flight:
+        code = " ".join(m_flight.group(1).upper().split())
+        compact = code.replace(" ", "")
+        if compact != code:
+            return f'"{code}" OR {compact}'
+        return code
+    m_conf = _CONFIRMATION_RE.search(desc)
+    if m_conf:
+        return m_conf.group(1).upper()
+    if not title or title == "(No title)":
+        return None
+    cleaned = re.sub(r"^(?:flight\s+to|stay\s+at|reservation\s+at)\s+", "", title, flags=re.IGNORECASE).strip()
+    return (cleaned or title)[:120]
+
+
+def _relaxed_email_query(query: str) -> str | None:
+    """Return a broader fallback Gmail query when an exact/quoted query returns zero hits."""
+    raw = (query or "").strip()
+    if not raw:
+        return None
+    cleaned = re.sub(r'["()\[\]]+', " ", raw)
+    cleaned = re.sub(r"\b(?:OR|AND)\b", " ", cleaned)
+    cleaned = re.sub(r"^(?:flight\s+to|stay\s+at|reservation\s+at)\s+", "", cleaned, flags=re.IGNORECASE)
+    tokens = [t for t in cleaned.split() if len(t) >= 2]
+    relaxed = " ".join(tokens[:6]).strip()
+    if not relaxed or relaxed.lower() == raw.lower():
+        return None
+    return relaxed
+
+
+def _html_to_clean_text(raw_html: str) -> str:
+    """Convert email HTML into clean, readable plain text."""
+    if not raw_html:
+        return ""
+    s = _STRIP_BLOCK_TAGS_RE.sub(" ", raw_html)
+    s = _BLOCK_BREAK_RE.sub("\n", s)
+    s = _HTML_TAG_RE.sub(" ", s)
+    s = _html.unescape(s)
+    lines = [" ".join(line.split()) for line in s.splitlines()]
+    out_lines: list[str] = []
+    blank_run = 0
+    for line in lines:
+        if not line:
+            blank_run += 1
+            if blank_run <= 1 and out_lines:
+                out_lines.append("")
+        else:
+            blank_run = 0
+            out_lines.append(line)
+    return "\n".join(out_lines).strip()
 
 
 def build_gmail_message_url(thread_or_msg_id: str, account_email: str | None = None) -> str:
@@ -314,21 +381,56 @@ def get_connector_tools_for_user(
     return openai_tools, tool_map, prompt
 
 
+def _b64url_decode_text(data: str | None) -> str:
+    if not data:
+        return ""
+    padded = data + "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace")
+
+
+def _extract_gmail_parts(payload: dict[str, Any]) -> tuple[str, str, list[dict[str, Any]]]:
+    """Extract `(plain_text, html_text, attachments)` from a Gmail MIME payload."""
+    plain_chunks: list[str] = []
+    html_chunks: list[str] = []
+    attachments: list[dict[str, Any]] = []
+
+    def _walk(node: dict[str, Any]) -> None:
+        mime = (node.get("mimeType") or "").lower()
+        filename = str(node.get("filename") or "").strip()
+        body = node.get("body") or {}
+        if filename:
+            attachments.append(
+                {
+                    "filename": filename,
+                    "mime_type": mime or "application/octet-stream",
+                    "size": int(body.get("size") or 0),
+                }
+            )
+        data = body.get("data")
+        if mime == "text/plain" and data and not filename:
+            plain_chunks.append(_b64url_decode_text(data))
+        elif mime == "text/html" and data and not filename:
+            html_chunks.append(_b64url_decode_text(data))
+        for part in node.get("parts") or []:
+            _walk(part)
+        if not node.get("parts") and data and not filename and mime not in ("text/plain", "text/html"):
+            if "html" in mime:
+                html_chunks.append(_b64url_decode_text(data))
+            elif mime.startswith("text/"):
+                plain_chunks.append(_b64url_decode_text(data))
+
+    _walk(payload or {})
+    plain_text = "\n\n".join(c.strip() for c in plain_chunks if c and c.strip()).strip()
+    html_text = "\n".join(c for c in html_chunks if c and c.strip()).strip()
+    if not plain_text and html_text:
+        plain_text = _html_to_clean_text(html_text)
+    return plain_text, html_text, attachments
+
+
 def _decode_gmail_body(payload: dict[str, Any]) -> str:
     """Extract readable plain-text body from a Gmail message payload."""
-    mime = (payload.get("mimeType") or "").lower()
-    body_data = (payload.get("body") or {}).get("data")
-    if mime == "text/plain" and body_data:
-        padded = body_data + "=" * (-len(body_data) % 4)
-        return base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace")
-    for part in payload.get("parts") or []:
-        text = _decode_gmail_body(part)
-        if text:
-            return text
-    if body_data:
-        padded = body_data + "=" * (-len(body_data) % 4)
-        return base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace")
-    return ""
+    plain_text, _, _ = _extract_gmail_parts(payload)
+    return plain_text
 
 
 def get_google_calendar_today(
@@ -385,6 +487,7 @@ def get_google_calendar_today(
             seen_keys.add(dedupe_key)
             html_link = str(ev.get("htmlLink") or "").strip() or None
             email_url, has_direct_email = _extract_event_email_link(ev, acct_email)
+            email_query = _build_event_email_query(ev)
             out.append(
                 {
                     "id": ev.get("id") or "",
@@ -399,6 +502,7 @@ def get_google_calendar_today(
                     "html_link": html_link,
                     "email_url": email_url,
                     "has_direct_email": has_direct_email,
+                    "email_query": email_query,
                 }
             )
     out.sort(key=lambda item: str(item.get("start") or ""))
@@ -666,3 +770,191 @@ def call_connector_tool(
         }
 
     return {"ok": False, "is_error": True, "error": f"Unknown Google connector tool: {tool_name}"}
+
+
+# ---------------------------------------------------------------------------
+# Direct In-App Email Viewer Helpers (mobile + desktop friendly, no Gmail redirect)
+# ---------------------------------------------------------------------------
+
+
+def _fetch_gmail_message_full(
+    access_token: str,
+    row: dict[str, Any],
+    message_id: str,
+    *,
+    timeout: float = 12.0,
+) -> dict[str, Any] | None:
+    resp = httpx.get(
+        f"{GOOGLE_GMAIL_API}/users/me/messages/{message_id}",
+        headers={"Authorization": f"Bearer {access_token}"},
+        params={"format": "full"},
+        timeout=timeout,
+        follow_redirects=False,
+    )
+    if resp.status_code >= 400:
+        return None
+    m = resp.json()
+    hdrs = {h["name"].lower(): h["value"] for h in (m.get("payload", {}).get("headers") or [])}
+    plain_text, _, attachments = _extract_gmail_parts(m.get("payload") or {})
+    acct_email = row.get("account_email")
+    thread_id = str(m.get("threadId") or message_id)
+    return {
+        "message_id": message_id,
+        "thread_id": thread_id,
+        "subject": hdrs.get("subject", "(No subject)"),
+        "from": hdrs.get("from", ""),
+        "to": hdrs.get("to", ""),
+        "date": hdrs.get("date", ""),
+        "snippet": _html.unescape(str(m.get("snippet") or "")),
+        "body_text": plain_text[:40000],
+        "attachments": attachments[:12],
+        "gmail_url": build_gmail_message_url(thread_id, acct_email),
+        "account_email": acct_email,
+        "account_scope": str(row.get("scope") or "personal"),
+        "account_label": _account_display_label(row),
+    }
+
+
+def lookup_gmail_for_user(
+    username: str | None,
+    *,
+    query: str,
+    fallback_query: str | None = None,
+    account: str | None = None,
+    max_results: int = 5,
+    user_circles: list[str] | None = None,
+) -> dict[str, Any]:
+    """Search connected personal/shared Gmail accounts and return matching metadata + top full email."""
+    pairs = _get_accessible_google_tokens(username, user_circles=user_circles)
+    if not pairs:
+        return {"ok": False, "error": "No connected Google account found.", "matches": [], "active_message": None}
+
+    selected = _select_google_accounts(pairs, account, default_all=True)
+    limit = max(1, min(int(max_results or 5), 8))
+
+    candidate_queries: list[str] = []
+    for candidate in (query, fallback_query, _relaxed_email_query(query), _relaxed_email_query(fallback_query or "")):
+        cleaned = " ".join((candidate or "").strip().split())
+        if cleaned and cleaned.lower() not in {c.lower() for c in candidate_queries}:
+            candidate_queries.append(cleaned[:160])
+
+    if not candidate_queries:
+        return {"ok": False, "error": "Search query is required.", "matches": [], "active_message": None}
+
+    matches: list[dict[str, Any]] = []
+    top_pair: tuple[str, dict[str, Any], str] | None = None
+    query_used = candidate_queries[0]
+    last_err: str | None = None
+
+    for q_try in candidate_queries:
+        query_used = q_try
+        found_for_query: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for access_token, row in selected:
+            headers = {"Authorization": f"Bearer {access_token}"}
+            try:
+                resp = httpx.get(
+                    f"{GOOGLE_GMAIL_API}/users/me/messages",
+                    headers=headers,
+                    params={"q": q_try, "maxResults": limit},
+                    timeout=10.0,
+                    follow_redirects=False,
+                )
+            except Exception as exc:
+                last_err = f"Gmail search failed: {exc}"
+                continue
+            if resp.status_code >= 400:
+                last_err = f"Gmail search returned HTTP {resp.status_code}"
+                continue
+            msg_refs = resp.json().get("messages") or []
+            acct_email = row.get("account_email")
+            acct_scope = str(row.get("scope") or "personal")
+            acct_label = _account_display_label(row)
+            for ref in msg_refs[:limit]:
+                mid = str(ref.get("id") or "").strip()
+                if not mid or mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                try:
+                    m_resp = httpx.get(
+                        f"{GOOGLE_GMAIL_API}/users/me/messages/{mid}",
+                        headers=headers,
+                        params={"format": "metadata", "metadataHeaders": ["From", "To", "Subject", "Date"]},
+                        timeout=8.0,
+                        follow_redirects=False,
+                    )
+                except Exception:
+                    continue
+                if m_resp.status_code != 200:
+                    continue
+                m = m_resp.json()
+                hdrs = {h["name"].lower(): h["value"] for h in (m.get("payload", {}).get("headers") or [])}
+                thread_id = str(m.get("threadId") or mid)
+                found_for_query.append(
+                    {
+                        "message_id": mid,
+                        "thread_id": thread_id,
+                        "subject": hdrs.get("subject", "(No subject)"),
+                        "from": hdrs.get("from", ""),
+                        "to": hdrs.get("to", ""),
+                        "date": hdrs.get("date", ""),
+                        "snippet": _html.unescape(str(m.get("snippet") or "")),
+                        "gmail_url": build_gmail_message_url(thread_id, acct_email),
+                        "account_email": acct_email,
+                        "account_scope": acct_scope,
+                        "account_label": acct_label,
+                    }
+                )
+                if top_pair is None:
+                    top_pair = (access_token, row, mid)
+                if len(found_for_query) >= limit:
+                    break
+            if len(found_for_query) >= limit:
+                break
+        if found_for_query:
+            matches = found_for_query
+            break
+
+    if not matches:
+        return {
+            "ok": True if last_err is None else False,
+            "query_used": query_used,
+            "account_email": selected[0][1].get("account_email") if len(selected) == 1 else None,
+            "matches": [],
+            "active_message": None,
+            **({"error": last_err} if last_err else {}),
+        }
+
+    active_message = None
+    if top_pair is not None:
+        active_message = _fetch_gmail_message_full(top_pair[0], top_pair[1], top_pair[2])
+
+    return {
+        "ok": True,
+        "query_used": query_used,
+        "account_email": matches[0].get("account_email"),
+        "matches": matches,
+        "active_message": active_message,
+    }
+
+
+def read_gmail_message_for_user(
+    username: str | None,
+    *,
+    message_id: str,
+    account: str | None = None,
+    user_circles: list[str] | None = None,
+) -> dict[str, Any]:
+    """Read a specific Gmail message from the user's connected personal/shared accounts."""
+    mid = (message_id or "").strip()
+    if not _MSG_ID_RE.match(mid):
+        return {"ok": False, "error": "Invalid Gmail message ID."}
+    pairs = _get_accessible_google_tokens(username, user_circles=user_circles)
+    if not pairs:
+        return {"ok": False, "error": "No connected Google account found."}
+    selected = _select_google_accounts(pairs, account, default_all=True)
+    for access_token, row in selected:
+        msg = _fetch_gmail_message_full(access_token, row, mid)
+        if msg is not None:
+            return {"ok": True, "message": msg}
+    return {"ok": False, "error": "Email not found in your connected Google accounts."}

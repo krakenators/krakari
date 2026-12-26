@@ -12,6 +12,8 @@ import type {
 	EntityItem,
 	EntityType,
 	EventRecord,
+	GmailLookupResponse,
+	GmailMessageDetail,
 	HouseholdConfig,
 	HouseholdList,
 	HouseholdMember,
@@ -1018,6 +1020,29 @@ export const api = {
 		}>
 	> {
 		return apiFetch('/api/connectors/shared');
+	},
+
+	lookupGoogleEmail(params: {
+		q: string;
+		fallback_q?: string | null;
+		account?: string | null;
+		max_results?: number;
+	}): Promise<GmailLookupResponse> {
+		const qs = new URLSearchParams({ q: params.q });
+		if (params.fallback_q?.trim()) qs.set('fallback_q', params.fallback_q.trim());
+		if (params.account?.trim()) qs.set('account', params.account.trim());
+		if (params.max_results) qs.set('max_results', String(params.max_results));
+		return apiFetch<GmailLookupResponse>(`/api/connectors/google/emails/lookup?${qs}`);
+	},
+
+	readGoogleEmail(
+		messageId: string,
+		account?: string | null
+	): Promise<{ ok: boolean; message: GmailMessageDetail }> {
+		const qs = account?.trim() ? `?account=${encodeURIComponent(account.trim())}` : '';
+		return apiFetch<{ ok: boolean; message: GmailMessageDetail }>(
+			`/api/connectors/google/emails/${encodeURIComponent(messageId)}${qs}`
+		);
 	},
 
 	listAdminConnectors(): Promise<
