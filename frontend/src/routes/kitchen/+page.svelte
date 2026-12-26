@@ -16,7 +16,6 @@
 		Sparkles,
 		Tag,
 		Trash2,
-		Upload,
 		UtensilsCrossed,
 		X
 	} from 'lucide-svelte';
@@ -187,17 +186,44 @@
 	let recipes = $state<RecipeSummary[]>([]);
 	let recipesLoading = $state(false);
 	let recipeSearch = $state('');
-	let addRecipeMode = $state<'none' | 'url' | 'note' | 'file'>('none');
+	let addRecipeMode = $state<'none' | 'url'>('none');
 	let recipeUrl = $state('');
 	let recipeUrlNotes = $state('');
-	let recipeTitle = $state('');
-	let recipeText = $state('');
-	let recipeFile = $state<File | null>(null);
 	let importingRecipe = $state(false);
 	let activeRecipe = $state<RecipeSummary | null>(null);
 	let recipeTweakInput = $state('');
 	let adaptingRecipe = $state(false);
 	let adaptMessage = $state<string | null>(null);
+
+	function closeRecipeViewer() {
+		activeRecipe = null;
+		adaptMessage = null;
+		recipeTweakInput = '';
+	}
+
+	function handleKitchenKeydown(e: KeyboardEvent) {
+		if (e.key === 'Escape' && activeRecipe) {
+			closeRecipeViewer();
+		}
+	}
+
+	function formatDuration(raw: string | undefined): string {
+		if (!raw) return '';
+		const m = raw.trim().match(/^(\d+)\s*(?:m|min|mins|minutes?)$/i);
+		if (!m) return raw;
+		const total = Number(m[1]);
+		if (!Number.isFinite(total) || total < 60) return `${total}m`;
+		const days = Math.floor(total / 1440);
+		const remAfterDays = total % 1440;
+		const hours = Math.floor(remAfterDays / 60);
+		const mins = remAfterDays % 60;
+		if (days > 0) {
+			return [days ? `${days}d` : '', hours ? `${hours}h` : '', mins ? `${mins}m` : '']
+				.filter(Boolean)
+				.join(' ');
+		}
+		return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+	}
 
 	async function handleAdaptActiveRecipe(e: Event) {
 		e.preventDefault();
@@ -271,34 +297,6 @@
 		}
 	}
 
-	async function handleSaveRecipeNote(e: Event) {
-		e.preventDefault();
-		if (!recipeText.trim() || importingRecipe) return;
-		importingRecipe = true;
-		errorMsg = null;
-		try {
-			const res = await api.createRecipeNote({
-				title: recipeTitle.trim() || undefined,
-				text: recipeText.trim()
-			});
-			const isAsync = res.status === 'queued' || res.status === 'processing';
-			flashToast(
-				isAsync
-					? `Queued "${res.title || 'Recipe'}" — structuring in background`
-					: `Saved "${res.title || 'Recipe'}"`
-			);
-			recipeTitle = '';
-			recipeText = '';
-			addRecipeMode = 'none';
-			appState.notifyRecordsChanged();
-			await loadRecipes();
-		} catch (err) {
-			errorMsg = err instanceof Error ? err.message : 'Failed to save recipe';
-		} finally {
-			importingRecipe = false;
-		}
-	}
-
 	async function retryRecipe(recipe: RecipeSummary) {
 		try {
 			await api.retryDocument(recipe.id);
@@ -326,32 +324,6 @@
 			appState.notifyRecordsChanged();
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'Failed to remove recipe';
-		}
-	}
-
-	async function handleUploadRecipeFile(e: Event) {
-		e.preventDefault();
-		if (!recipeFile || importingRecipe) return;
-		importingRecipe = true;
-		errorMsg = null;
-		try {
-			await api.ingestFile({
-				file: recipeFile,
-				title: recipeTitle.trim() || undefined,
-				category: 'recipe',
-				domain: 'kitchen',
-				visibility: 'household'
-			});
-			flashToast(`Queued "${recipeFile.name}" for Kitchen OCR`);
-			recipeFile = null;
-			recipeTitle = '';
-			addRecipeMode = 'none';
-			appState.notifyRecordsChanged();
-			await loadRecipes();
-		} catch (err) {
-			errorMsg = err instanceof Error ? err.message : 'Failed to upload recipe file';
-		} finally {
-			importingRecipe = false;
 		}
 	}
 
@@ -385,7 +357,9 @@
 	});
 
 	$effect(() => {
+		if (!appState.configLoaded) return;
 		void appState.currentUser;
+		void appState.recordsVersion;
 		void pantryLocation;
 		const q = pantrySearch.trim();
 		const delay = q ? 250 : 0;
@@ -396,7 +370,9 @@
 	});
 
 	$effect(() => {
+		if (!appState.configLoaded) return;
 		void appState.currentUser;
+		void appState.recordsVersion;
 		const q = recipeSearch.trim();
 		const delay = q ? 250 : 0;
 		const timer = setTimeout(() => {
@@ -418,6 +394,8 @@
 		return () => clearInterval(timer);
 	});
 </script>
+
+<svelte:window onkeydown={handleKitchenKeydown} />
 
 <div class="flex-1 overflow-y-auto px-4 py-6 md:px-8">
 	<div class="mx-auto max-w-5xl space-y-5">
@@ -859,73 +837,6 @@
 							</button>
 						</div>
 					</form>
-				{:else if addRecipeMode === 'note'}
-					<form
-						onsubmit={handleSaveRecipeNote}
-						class="space-y-2.5 rounded-2xl border border-stone-200 bg-white p-4 shadow-2xs dark:border-stone-800 dark:bg-[#1d1d1b]"
-					>
-						<input
-							type="text"
-							bind:value={recipeTitle}
-							placeholder="Recipe title (optional — auto-detected)"
-							class="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-sm outline-none focus:border-amber-500 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100"
-						/>
-						<textarea
-							rows="5"
-							required
-							bind:value={recipeText}
-							placeholder="Paste ingredients and steps…"
-							class="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs outline-none focus:border-amber-500 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100"
-						></textarea>
-						<div class="flex justify-end gap-2">
-							<button type="button" onclick={() => (addRecipeMode = 'none')} class="rounded-xl px-3 py-1.5 text-xs text-stone-500">
-								Cancel
-							</button>
-							<button
-								type="submit"
-								disabled={importingRecipe}
-								class="rounded-xl bg-stone-900 px-4 py-1.5 text-xs font-medium text-white disabled:opacity-50 dark:bg-amber-600 dark:text-stone-950"
-							>
-								{importingRecipe ? 'Saving…' : 'Save Recipe'}
-							</button>
-						</div>
-					</form>
-				{:else if addRecipeMode === 'file'}
-					<form
-						onsubmit={handleUploadRecipeFile}
-						class="space-y-2.5 rounded-2xl border border-stone-200 bg-white p-4 shadow-2xs dark:border-stone-800 dark:bg-[#1d1d1b]"
-					>
-						<p class="text-xs text-stone-600 dark:text-stone-400">
-							Upload a cookbook photo, handwritten recipe card, or PDF — processed via Vision OCR directly into the isolated Kitchen vault.
-						</p>
-						<input
-							type="text"
-							bind:value={recipeTitle}
-							placeholder="Optional recipe title"
-							class="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100"
-						/>
-						<input
-							type="file"
-							accept="image/*,application/pdf"
-							onchange={(e) => {
-								const input = e.currentTarget as HTMLInputElement;
-								recipeFile = input.files?.[0] ?? null;
-							}}
-							class="block w-full text-xs text-stone-600 dark:text-stone-300"
-						/>
-						<div class="flex justify-end gap-2">
-							<button type="button" onclick={() => (addRecipeMode = 'none')} class="rounded-xl px-3 py-1.5 text-xs text-stone-500">
-								Cancel
-							</button>
-							<button
-								type="submit"
-								disabled={importingRecipe || !recipeFile}
-								class="rounded-xl bg-stone-900 px-4 py-1.5 text-xs font-medium text-white disabled:opacity-50 dark:bg-amber-600 dark:text-stone-950"
-							>
-								{importingRecipe ? 'Uploading…' : 'Upload to Kitchen'}
-							</button>
-						</div>
-					</form>
 				{/if}
 
 				<!-- Recipes Grid -->
@@ -936,7 +847,7 @@
 						<BookOpen class="mx-auto h-7 w-7 text-stone-400" />
 						<p class="mt-2 text-sm font-medium text-stone-700 dark:text-stone-300">Your Recipe Vault is empty.</p>
 						<p class="mt-1 text-xs text-stone-500">
-							Import a URL, paste text, or upload a cookbook photo above. Recipes stay completely separate from your main Library.
+							Import a URL above, or paste a recipe or drop a cookbook photo in the composer below. Recipes stay completely separate from your main Library.
 						</p>
 					</div>
 				{:else}
@@ -1003,8 +914,8 @@
 										{#if rmeta.prep_time || rmeta.cook_time || rmeta.servings}
 											<p class="mt-1 text-xs text-stone-500 dark:text-stone-400">
 												{[
-													rmeta.prep_time ? `Prep ${rmeta.prep_time}` : '',
-													rmeta.cook_time ? `Cook ${rmeta.cook_time}` : '',
+													rmeta.prep_time ? `Prep ${formatDuration(rmeta.prep_time)}` : '',
+													rmeta.cook_time ? `Cook ${formatDuration(rmeta.cook_time)}` : '',
 													rmeta.servings ? `Serves ${rmeta.servings}` : ''
 												]
 													.filter(Boolean)
@@ -1089,11 +1000,16 @@
 
 <!-- Recipe Detail Modal / Slide-Over -->
 {#if activeRecipe}
-	<div class="fixed inset-0 z-50 flex justify-end bg-stone-950/40 backdrop-blur-[1px]">
+	<div
+		role="dialog"
+		aria-modal="true"
+		aria-label={activeRecipe.title || 'Recipe details'}
+		class="fixed inset-0 z-[60] flex justify-end bg-stone-950/40 backdrop-blur-[1px]"
+	>
 		<button
 			type="button"
 			aria-label="Close recipe viewer"
-			onclick={() => (activeRecipe = null)}
+			onclick={closeRecipeViewer}
 			class="flex-1"
 		></button>
 		<div class="flex h-full w-full max-w-xl flex-col bg-[#faf8f5] shadow-2xl dark:bg-[#181816]">
@@ -1134,11 +1050,8 @@
 					</button>
 					<button
 						type="button"
-						onclick={() => {
-							activeRecipe = null;
-							adaptMessage = null;
-							recipeTweakInput = '';
-						}}
+						onclick={closeRecipeViewer}
+						aria-label="Close recipe viewer"
 						class="rounded-lg p-1.5 text-stone-500 hover:bg-stone-200 dark:hover:bg-stone-800"
 					>
 						<X class="h-4 w-4" />

@@ -42,9 +42,24 @@ export function localTodayIso(): string {
 	return `${y}-${m}-${d}`;
 }
 
+function normalizeInlineMath(raw: string): string {
+	if (!raw || !raw.includes('$')) return raw;
+	return raw
+		.replace(
+			/\$(\d*)\s*\\(?:t|d)?frac\{([^{}]+)\}\{([^{}]+)\}\$/g,
+			(_, whole: string, num: string, den: string) =>
+				whole ? `${whole} ${num.trim()}/${den.trim()}` : `${num.trim()}/${den.trim()}`
+		)
+		.replace(
+			/\$(\d+)\s*\^\s*\{?\\circ\}?(?:\s*\\text\{([CF])\})?([CF])?\$/g,
+			(_, deg: string, u1: string, u2: string) => `${deg}°${u1 || u2 || ''}`
+		)
+		.replace(/\$\s*\\times\s*\$/g, '×');
+}
+
 export function renderMarkdown(raw: string): string {
 	ensureDomPurifyHooks();
-	const html = marked.parse(raw || '', { async: false }) as string;
+	const html = marked.parse(normalizeInlineMath(raw || ''), { async: false }) as string;
 	return DOMPurify.sanitize(html, {
 		FORBID_TAGS: ['img', 'form', 'input', 'button', 'iframe', 'object', 'embed', 'style'],
 		FORBID_ATTR: ['style'],

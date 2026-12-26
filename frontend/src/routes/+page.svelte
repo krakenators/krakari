@@ -207,7 +207,7 @@
 			</div>
 
 			<!-- Quick Context Strip: 1-tap into Core Dossiers & Groceries Sheet -->
-			<div class="-mx-1 flex items-center gap-1.5 overflow-x-auto px-1 pb-0.5">
+			<div class="-mx-1 flex items-center gap-1.5 overflow-x-auto px-1 pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
 				<button
 					type="button"
 					onclick={() => (groceriesSheetOpen = true)}

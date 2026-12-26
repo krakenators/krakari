@@ -8,6 +8,7 @@
 		ChevronUp,
 		Circle,
 		Clock,
+		Lock,
 		RefreshCw,
 		ShoppingCart,
 		SlidersHorizontal,
@@ -64,7 +65,28 @@
 	let openTasks = $derived(showTasks ? (insights?.open_tasks ?? []) : []);
 	let expiringPantry = $derived(showPantry ? (insights?.expiring_pantry ?? []) : []);
 	let calendarToday = $derived(showCalendar ? (insights?.calendar_today ?? []) : []);
-	let upcomingItems = $derived(showUpcoming ? (insights?.upcoming ?? []) : []);
+	let upcomingItems = $derived.by(() => {
+		if (!showUpcoming) return [];
+		const raw = insights?.upcoming ?? [];
+		const recent = insights?.recent_events ?? [];
+		if (recent.length === 0) return raw;
+		const recentEventIds = new Set(recent.map((e) => e.id).filter(Boolean));
+		const recentDocDates = new Set(
+			recent.map((e) => `${e.document_id ?? ''}|${(e.event_date || '').slice(0, 10)}`)
+		);
+		const recentTitleDates = new Set(
+			recent.map((e) => `${e.title.trim().toLowerCase()}|${(e.event_date || '').slice(0, 10)}`)
+		);
+		return raw.filter((item) => {
+			if (item.event_id && recentEventIds.has(item.event_id)) return false;
+			const dueDay = (item.due_date || '').slice(0, 10);
+			if (dueDay) {
+				if (item.document_id && recentDocDates.has(`${item.document_id}|${dueDay}`)) return false;
+				if (recentTitleDates.has(`${item.title.trim().toLowerCase()}|${dueDay}`)) return false;
+			}
+			return true;
+		});
+	});
 	let briefing = $derived(insights?.briefing ?? null);
 	let hasBriefingItems = $derived(
 		calendarToday.length > 0 ||
@@ -153,6 +175,11 @@
 		if (days === 0) return 'Expires today';
 		if (days === 1) return 'Expires tomorrow';
 		return `In ${days}d`;
+	}
+
+	function formatCategoryLabel(cat: string | null | undefined): string {
+		if (!cat) return '';
+		return cat.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
 	}
 </script>
 
@@ -258,7 +285,7 @@
 								<div class="grid gap-1.5 sm:grid-cols-2">
 									{#each calendarToday.slice(0, 4) as ev, idx (`${ev.title}-${ev.start}-${idx}`)}
 										<div
-											class="flex items-start justify-between gap-2 rounded-xl border border-stone-200/70 bg-white/80 px-2.5 py-2 dark:border-stone-800 dark:bg-stone-900/50"
+											class="flex min-w-0 items-start justify-between gap-2 rounded-xl border border-stone-200/70 bg-white/80 px-2.5 py-2 dark:border-stone-800 dark:bg-stone-900/50"
 										>
 											<div class="min-w-0">
 												<p class="truncate text-xs font-medium text-stone-900 dark:text-stone-100">
@@ -285,7 +312,7 @@
 						<div class="grid gap-3 md:grid-cols-2">
 							<!-- Open Tasks / Needs Attention -->
 							{#if openTasks.length > 0}
-								<div class="space-y-1.5">
+								<div class="min-w-0 space-y-1.5">
 									<div class="flex items-center justify-between">
 										<span class="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-300">
 											<CheckCircle2 class="h-3.5 w-3.5" />
@@ -300,7 +327,7 @@
 									</div>
 									{#each openTasks.slice(0, briefingFocused ? 5 : 4) as task (task.id)}
 										<div
-											class="flex items-start justify-between gap-2 rounded-xl border border-stone-200/70 bg-white/80 px-2.5 py-2 dark:border-stone-800 dark:bg-stone-900/50"
+											class="flex min-w-0 items-start justify-between gap-2 rounded-xl border border-stone-200/70 bg-white/80 px-2.5 py-2 dark:border-stone-800 dark:bg-stone-900/50"
 										>
 											<div class="flex min-w-0 items-start gap-2">
 												<button
@@ -339,7 +366,7 @@
 
 							<!-- Expiring Fridge / Pantry Items with 1-Tap Action Pills -->
 							{#if expiringPantry.length > 0}
-								<div class="space-y-1.5">
+								<div class="min-w-0 space-y-1.5">
 									<div class="flex items-center justify-between">
 										<span class="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
 											<UtensilsCrossed class="h-3.5 w-3.5" />
@@ -354,7 +381,7 @@
 									</div>
 									{#each expiringPantry.slice(0, briefingFocused ? 4 : 3) as item (item.id)}
 										<div
-											class="space-y-1.5 rounded-xl border border-stone-200/70 bg-white/80 px-2.5 py-2 dark:border-stone-800 dark:bg-stone-900/50"
+											class="min-w-0 space-y-1.5 rounded-xl border border-stone-200/70 bg-white/80 px-2.5 py-2 dark:border-stone-800 dark:bg-stone-900/50"
 										>
 											<div class="flex items-center justify-between gap-2">
 												<p class="truncate text-xs font-medium text-stone-900 dark:text-stone-100">
@@ -424,7 +451,7 @@
 						<!-- Upcoming / Expiring Soon -->
 						{#if upcomingItems.length > 0}
 							<div
-								class="rounded-2xl border border-stone-200/80 bg-white/90 p-3.5 shadow-2xs dark:border-stone-800 dark:bg-[#1d1d1b]"
+								class="min-w-0 rounded-2xl border border-stone-200/80 bg-white/90 p-3.5 shadow-2xs dark:border-stone-800 dark:bg-[#1d1d1b]"
 							>
 								<div class="mb-2 flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-400">
 									<BellRing class="h-3.5 w-3.5" />
@@ -469,7 +496,7 @@
 						<!-- Recent Activity -->
 						{#if insights.recent_events.length > 0}
 							<div
-								class="rounded-2xl border border-stone-200/80 bg-white/90 p-3.5 shadow-2xs dark:border-stone-800 dark:bg-[#1d1d1b]"
+								class="min-w-0 rounded-2xl border border-stone-200/80 bg-white/90 p-3.5 shadow-2xs dark:border-stone-800 dark:bg-[#1d1d1b]"
 							>
 								<div class="mb-2 flex items-center gap-1.5 text-xs font-semibold text-stone-700 dark:text-stone-300">
 									<Clock class="h-3.5 w-3.5 text-stone-500" />
@@ -486,14 +513,25 @@
 													onQuickAsk(`Tell me about ${ev.title} on ${ev.event_date}`);
 												}
 											}}
-											class="flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition hover:bg-stone-100/90 dark:hover:bg-stone-800/80"
+											class="flex w-full min-w-0 items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition hover:bg-stone-100/90 dark:hover:bg-stone-800/80"
 										>
 											<div class="min-w-0">
-												<p class="truncate text-xs font-medium text-stone-900 dark:text-stone-100">
-													{ev.title}
-												</p>
+												<div class="flex items-center gap-1.5">
+													<p class="truncate text-xs font-medium text-stone-900 dark:text-stone-100">
+														{ev.title}
+													</p>
+													{#if ev.visibility === 'private'}
+														<span
+															class="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-stone-800 dark:text-stone-300"
+															title="Private record — visible only to you"
+														>
+															<Lock class="h-2.5 w-2.5" />
+															<span>Private</span>
+														</span>
+													{/if}
+												</div>
 												<p class="truncate text-[11px] text-stone-500 dark:text-stone-400">
-													{ev.provider_or_location || ev.category}
+													{ev.provider_or_location || formatCategoryLabel(ev.category)}
 													{#if ev.people?.length}
 														• {ev.people.join(', ')}
 													{/if}

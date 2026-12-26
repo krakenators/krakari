@@ -192,8 +192,7 @@
 	}
 
 	function wizardStep(conn: ConnectorItem): 1 | 2 | 3 {
-		if (!conn.connected) return 1;
-		if (!conn.config?.sync_enabled) return 2;
+		if (!conn.connected || conn.status === 'needs_reauth') return 1;
 		return 3;
 	}
 
@@ -243,22 +242,22 @@
 				{@const draft = policyDrafts[conn.provider]}
 				<div class="rounded-xl border border-stone-200/80 bg-stone-50/70 p-3.5 dark:border-stone-800 dark:bg-stone-900/50">
 					<!-- 3-State Stepper Indicator -->
-					<div class="mb-3 flex flex-wrap items-center gap-2 text-[10px] font-semibold uppercase tracking-wide">
+					<div class="mb-3 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide sm:gap-2">
 						<span class="rounded-full px-2 py-0.5 {step >= 1 ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-300' : 'bg-stone-200 text-stone-500'}">
 							1. Connect
 						</span>
-						<span class="text-stone-300 dark:text-stone-700">→</span>
+						<span class="hidden text-stone-300 sm:inline dark:text-stone-700" aria-hidden="true">→</span>
 						<span class="rounded-full px-2 py-0.5 {step >= 2 ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-300' : 'bg-stone-200 text-stone-500 dark:bg-stone-800'}">
 							2. Scoped Policy
 						</span>
-						<span class="text-stone-300 dark:text-stone-700">→</span>
+						<span class="hidden text-stone-300 sm:inline dark:text-stone-700" aria-hidden="true">→</span>
 						<span class="rounded-full px-2 py-0.5 {step === 3 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300' : 'bg-stone-200 text-stone-500 dark:bg-stone-800'}">
 							3. Active &amp; Healthy
 						</span>
 					</div>
 
 					<div class="flex flex-wrap items-center justify-between gap-3">
-						<div class="min-w-0 flex-1 space-y-1">
+						<div class="min-w-60 flex-1 space-y-1">
 							<div class="flex flex-wrap items-center gap-2">
 								<span class="text-sm font-semibold text-stone-900 dark:text-stone-100">
 									{conn.display_name}
@@ -268,6 +267,11 @@
 										<Check class="h-3 w-3" />
 										Connected{conn.account_email ? ` · ${conn.account_email}` : ''}
 									</span>
+									{#if !conn.config?.sync_enabled}
+										<span class="rounded-full bg-stone-200/80 px-2 py-0.5 text-[11px] font-medium text-stone-600 dark:bg-stone-800 dark:text-stone-400">
+											Auto-sync off
+										</span>
+									{/if}
 								{:else if conn.status === 'needs_reauth'}
 									<span class="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-900 dark:bg-amber-500/20 dark:text-amber-300">
 										Needs Reconnection

@@ -38,6 +38,37 @@
 		}
 	}
 
+	function sourceChipLabel(src: {
+		title?: string | null;
+		domain?: string | null;
+		url?: string | null;
+	}): string {
+		const rawTitle = (src.title || '').trim();
+		let host = (src.domain || '').trim().replace(/^www\./, '');
+		let slug = '';
+		if (src.url) {
+			try {
+				const u = new URL(src.url);
+				if (!host) host = u.hostname.replace(/^www\./, '');
+				const segs = u.pathname.split('/').filter(Boolean);
+				const last = segs[segs.length - 1] || '';
+				if (last && !/^(index|recipe|recipes)$/i.test(last)) {
+					slug = decodeURIComponent(last)
+						.replace(/\.[a-z0-9]+$/i, '')
+						.replace(/[-_]+/g, ' ')
+						.trim();
+				}
+			} catch {
+				// fallback to title/domain
+			}
+		}
+		const isBareHost =
+			!rawTitle || rawTitle.toLowerCase().replace(/^www\./, '') === host.toLowerCase();
+		if (!isBareHost) return rawTitle;
+		if (host && slug) return `${host} · ${slug}`;
+		return rawTitle || host || src.url || 'Web Source';
+	}
+
 	async function ensureRecipeSaved(meal: PlannedMeal, idx: number): Promise<string | null> {
 		const existing = savedRecipeIds[idx] || meal.saved_recipe_id;
 		if (existing) return existing;
@@ -188,7 +219,7 @@
 	</div>
 
 	<!-- Meal Cards -->
-	<div class="grid gap-2.5 sm:grid-cols-2">
+	<div class="grid gap-2.5 lg:grid-cols-2">
 		{#each plan.meals || [] as meal, idx (`${meal.title}-${idx}`)}
 			{@const safeUrl = safeHttpUrl(meal.recipe_url)}
 			{@const savedId = savedRecipeIds[idx] || meal.saved_recipe_id}
@@ -322,7 +353,7 @@
 							class="inline-flex items-center gap-1 rounded-full bg-stone-100 px-2 py-0.5 text-[10px] text-stone-600 transition hover:bg-stone-200 hover:text-stone-900 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
 						>
 							<ExternalLink class="h-2.5 w-2.5" />
-							<span class="max-w-44 truncate">{src.title || src.domain || sUrl}</span>
+							<span class="max-w-44 truncate">{sourceChipLabel(src)}</span>
 						</a>
 					{/if}
 				{/each}

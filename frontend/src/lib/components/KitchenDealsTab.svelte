@@ -100,7 +100,9 @@
 	}
 
 	$effect(() => {
+		if (!appState.configLoaded) return;
 		void appState.currentUser;
+		void appState.recordsVersion;
 		void selectedStore;
 		void includeExpired;
 		const q = searchQuery.trim();
@@ -191,7 +193,7 @@
 			</div>
 			<div class="grid gap-2 sm:grid-cols-2">
 				{#each actionableMatches as m (m.id)}
-					<div class="flex items-center justify-between gap-2 rounded-xl border border-emerald-200/70 bg-white/90 px-3 py-2 dark:border-emerald-500/20 dark:bg-stone-900/60">
+					<div class="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-emerald-200/70 bg-white/90 px-3 py-2 dark:border-emerald-500/20 dark:bg-stone-900/60">
 						<div class="min-w-0">
 							<p class="truncate text-xs font-semibold text-stone-900 dark:text-stone-100">
 								{m.item_name}
