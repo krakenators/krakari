@@ -45,10 +45,6 @@ _CONFIRMATION_RE = re.compile(
 )
 _MSG_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
 _STRIP_BLOCK_TAGS_RE = re.compile(r"<(script|style|head|noscript|iframe|object|embed)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
-_STRIP_VOID_DANGEROUS_RE = re.compile(r"<(script|iframe|object|embed|form|base)\b[^>]*>", re.IGNORECASE)
-_STRIP_EVENT_ATTR_RE = re.compile(r"""\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", re.IGNORECASE)
-_JS_URI_RE = re.compile(r"""(href|src)\s*=\s*(["'])\s*javascript:[^"']*\2""", re.IGNORECASE)
-_META_REFRESH_RE = re.compile(r"<meta\b[^>]*http-equiv\s*=\s*[\"']?refresh[\"']?[^>]*>", re.IGNORECASE)
 _BLOCK_BREAK_RE = re.compile(r"</?(?:br|p|div|tr|li|h[1-6]|section|article|header|footer|table)\b[^>]*>", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -108,31 +104,6 @@ def _html_to_clean_text(raw_html: str) -> str:
             blank_run = 0
             out_lines.append(line)
     return "\n".join(out_lines).strip()
-
-
-def _sanitize_email_html(raw_html: str) -> str:
-    """Defense-in-depth HTML sanitizer for rendering inside a strictly sandboxed iframe."""
-    if not raw_html:
-        return ""
-    cleaned = _STRIP_BLOCK_TAGS_RE.sub("", raw_html)
-    cleaned = _META_REFRESH_RE.sub("", cleaned)
-    cleaned = _STRIP_VOID_DANGEROUS_RE.sub("", cleaned)
-    cleaned = _STRIP_EVENT_ATTR_RE.sub("", cleaned)
-    cleaned = _JS_URI_RE.sub(r'\1=\2#\2', cleaned)
-    wrapper_style = (
-        '<base target="_blank" rel="noopener noreferrer">'
-        "<style>"
-        "html,body{margin:0;padding:12px;background:#ffffff;color:#1c1917;"
-        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
-        "font-size:14px;line-height:1.5;word-break:break-word;overflow-wrap:anywhere;}"
-        "img{max-width:100%!important;height:auto!important;}"
-        "table{max-width:100%!important;}"
-        "a{color:#b45309;}"
-        "</style>"
-    )
-    if re.search(r"<head\b[^>]*>", cleaned, re.IGNORECASE):
-        return re.sub(r"(<head\b[^>]*>)", rf"\1{wrapper_style}", cleaned, count=1, flags=re.IGNORECASE)
-    return f"<!doctype html><html><head><meta charset=\"utf-8\">{wrapper_style}</head><body>{cleaned}</body></html>"
 
 
 def build_gmail_message_url(thread_or_msg_id: str, account_email: str | None = None) -> str:
@@ -824,7 +795,7 @@ def _fetch_gmail_message_full(
         return None
     m = resp.json()
     hdrs = {h["name"].lower(): h["value"] for h in (m.get("payload", {}).get("headers") or [])}
-    plain_text, raw_html, attachments = _extract_gmail_parts(m.get("payload") or {})
+    plain_text, _, attachments = _extract_gmail_parts(m.get("payload") or {})
     acct_email = row.get("account_email")
     thread_id = str(m.get("threadId") or message_id)
     return {
@@ -836,7 +807,6 @@ def _fetch_gmail_message_full(
         "date": hdrs.get("date", ""),
         "snippet": _html.unescape(str(m.get("snippet") or "")),
         "body_text": plain_text[:40000],
-        "body_html": _sanitize_email_html(raw_html)[:120000] if raw_html else None,
         "attachments": attachments[:12],
         "gmail_url": build_gmail_message_url(thread_id, acct_email),
         "account_email": acct_email,

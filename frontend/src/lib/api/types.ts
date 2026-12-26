@@ -253,7 +253,6 @@ export interface GmailMessageSummary {
 
 export interface GmailMessageDetail extends GmailMessageSummary {
 	body_text: string;
-	body_html?: string | null;
 	attachments?: GmailAttachmentBrief[];
 }
 

@@ -2,8 +2,6 @@
 	import {
 		Calendar,
 		ExternalLink,
-		FileText,
-		Globe,
 		Loader2,
 		Mail,
 		Paperclip,
@@ -34,7 +32,6 @@
 	let queryUsed = $state('');
 	let customQuery = $state('');
 	let showSearchInput = $state(false);
-	let viewMode = $state<'text' | 'html'>('text');
 
 	let calHref = $derived(safeHttpUrl(event?.html_link));
 	let gmailHref = $derived(safeHttpUrl(activeMessage?.gmail_url || event?.email_url));
@@ -44,7 +41,6 @@
 		if (!primary) return;
 		loading = true;
 		error = null;
-		viewMode = 'text';
 		try {
 			const res = await api.lookupGoogleEmail({
 				q: primary,
@@ -74,7 +70,6 @@
 		if (!m.message_id || activeMessage?.message_id === m.message_id || loadingMessageId) return;
 		loadingMessageId = m.message_id;
 		error = null;
-		viewMode = 'text';
 		try {
 			const res = await api.readGoogleEmail(m.message_id, m.account_email || event?.account_email);
 			activeMessage = res.message;
@@ -362,45 +357,9 @@
 								{/if}
 							</div>
 
-							<!-- Clean Text / Original HTML Toggle -->
-							{#if activeMessage.body_html}
-								<div class="mt-3 flex items-center justify-between gap-2">
-									<div class="inline-flex rounded-lg border border-stone-200 bg-stone-100/80 p-0.5 dark:border-stone-700 dark:bg-stone-800/80">
-										<button
-											type="button"
-											onclick={() => (viewMode = 'text')}
-											class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition {viewMode === 'text'
-												? 'bg-white text-stone-900 shadow-2xs dark:bg-stone-900 dark:text-stone-100'
-												: 'text-stone-600 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-200'}"
-										>
-											<FileText class="h-3 w-3" />
-											<span>Clean Text</span>
-										</button>
-										<button
-											type="button"
-											onclick={() => (viewMode = 'html')}
-											class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition {viewMode === 'html'
-												? 'bg-white text-stone-900 shadow-2xs dark:bg-stone-900 dark:text-stone-100'
-												: 'text-stone-600 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-200'}"
-										>
-											<Globe class="h-3 w-3" />
-											<span>Original HTML</span>
-										</button>
-									</div>
-								</div>
-							{/if}
-
-							<!-- Content -->
+							<!-- Plain-Text Content (zero HTML/iframe/tracking-pixel surface) -->
 							<div class="mt-3">
-								{#if viewMode === 'html' && activeMessage.body_html}
-									<iframe
-										title={activeMessage.subject}
-										sandbox="allow-popups allow-popups-to-escape-sandbox"
-										referrerpolicy="no-referrer"
-										srcdoc={activeMessage.body_html}
-										class="h-[52dvh] min-h-[340px] w-full rounded-xl border border-stone-200 bg-white dark:border-stone-700"
-									></iframe>
-								{:else if activeMessage.body_text}
+								{#if activeMessage.body_text}
 									<div class="text-xs leading-relaxed whitespace-pre-wrap break-words text-stone-800 dark:text-stone-200">
 										{activeMessage.body_text}
 									</div>

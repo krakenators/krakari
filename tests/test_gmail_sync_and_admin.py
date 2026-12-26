@@ -363,7 +363,7 @@ def test_google_calendar_and_gmail_deep_links_extract_direct_and_fallback_urls()
         assert read_res["gmail_url"] == "https://mail.google.com/mail/?authuser=family%40example.com#all/thr456"
 
 
-def test_in_app_email_lookup_extracts_flight_query_and_sanitizes_html():
+def test_in_app_email_lookup_extracts_flight_query_and_returns_plain_text_only():
     import base64
     from app.services.google_connector import (
         _build_event_email_query,
@@ -449,9 +449,9 @@ def test_in_app_email_lookup_extracts_flight_query_and_sanitizes_html():
     assert active["subject"] == "Your Delta Flight Receipt (DL 1872)"
     assert active["snippet"] == "Your Delta flight DL 1872 & itinerary"
     assert "Flight DL 1872 confirmed" in active["body_text"]
-    assert "<script>" not in (active["body_html"] or "")
-    assert "onclick=" not in (active["body_html"] or "")
-    assert "javascript:" not in (active["body_html"] or "")
+    assert "alert(1)" not in active["body_text"]
+    assert "<script>" not in active["body_text"]
+    assert "body_html" not in active
     assert active["attachments"] == [{"filename": "itinerary.pdf", "mime_type": "application/pdf", "size": 24576}]
 
     # Rejects invalid message IDs (path traversal guard)
@@ -460,6 +460,7 @@ def test_in_app_email_lookup_extracts_flight_query_and_sanitizes_html():
 
 
 def test_google_email_viewer_routes_enforce_auth_and_return_payload():
+    from fastapi import Response
     from app.auth import UserContext
     from app.routers.connectors import api_lookup_google_email, api_read_google_email
 
@@ -471,9 +472,18 @@ def test_google_email_viewer_routes_enforce_auth_and_return_payload():
         "matches": [],
         "active_message": None,
     }
+    resp = Response()
     with patch("app.routers.connectors.lookup_gmail_for_user", return_value=fake_lookup) as mock_lookup:
-        out = api_lookup_google_email(q='"DL 1872" OR DL1872', fallback_q="Flight to Washington, DC", account="family@example.com", max_results=5, user=user)
+        out = api_lookup_google_email(
+            response=resp,
+            q='"DL 1872" OR DL1872',
+            fallback_q="Flight to Washington, DC",
+            account="family@example.com",
+            max_results=5,
+            user=user,
+        )
         assert out == fake_lookup
+        assert resp.headers.get("cache-control") == "no-store"
         mock_lookup.assert_called_once_with(
             "Anusha",
             query='"DL 1872" OR DL1872',
@@ -483,7 +493,9 @@ def test_google_email_viewer_routes_enforce_auth_and_return_payload():
             user_circles=["household", "parents"],
         )
 
+    read_resp = Response()
     with patch("app.routers.connectors.read_gmail_message_for_user", return_value={"ok": False, "error": "Email not found."}):
         with pytest.raises(HTTPException) as exc:
-            api_read_google_email(message_id="missing123", account=None, user=user)
+            api_read_google_email(message_id="missing123", response=read_resp, account=None, user=user)
         assert exc.value.status_code == 404
+        assert read_resp.headers.get("cache-control") == "no-store"

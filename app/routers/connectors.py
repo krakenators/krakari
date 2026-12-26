@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 
 from pydantic import BaseModel
@@ -70,12 +70,14 @@ def api_list_shared_connectors(
 
 @router.get("/google/emails/lookup")
 def api_lookup_google_email(
+    response: Response,
     q: str = Query(..., min_length=1, max_length=200),
     fallback_q: str | None = Query(default=None, max_length=200),
     account: str | None = Query(default=None, max_length=160),
     max_results: int = Query(default=5, ge=1, le=8),
     user: UserContext = Depends(get_user_context),
 ) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
     return lookup_gmail_for_user(
         user.username,
         query=q,
@@ -89,9 +91,11 @@ def api_lookup_google_email(
 @router.get("/google/emails/{message_id}")
 def api_read_google_email(
     message_id: str,
+    response: Response,
     account: str | None = Query(default=None, max_length=160),
     user: UserContext = Depends(get_user_context),
 ) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
     res = read_gmail_message_for_user(
         user.username,
         message_id=message_id,
