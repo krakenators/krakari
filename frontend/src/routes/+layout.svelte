@@ -50,6 +50,7 @@
 		activePath !== '/' &&
 			!activePath.startsWith('/chat/') &&
 			!activePath.startsWith('/settings') &&
+			!activePath.startsWith('/admin') &&
 			!activePath.startsWith('/share')
 	);
 

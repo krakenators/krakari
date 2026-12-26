@@ -6,7 +6,7 @@
 {#if toastStore.items.length > 0}
 	<div
 		aria-live="polite"
-		class="pointer-events-none fixed right-4 bottom-20 z-[70] flex max-w-sm flex-col gap-2 md:bottom-5"
+		class="pointer-events-none fixed top-16 right-4 z-[70] flex max-w-sm flex-col gap-2"
 	>
 		{#each toastStore.items as item (item.id)}
 			<div

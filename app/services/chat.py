@@ -1159,6 +1159,42 @@ def delete_thread(thread_id: UUID | str, owner_user: str) -> bool:
     return row is not None
 
 
+def _collect_chat_tools_and_prompt(
+    owner_user: str,
+    user_circles: list[str] | None,
+    *,
+    allow_capture: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, str], str]:
+    """Assemble MCP, connector, household-profile, and registered domain tools/prompts."""
+    mcp_tools, mcp_tool_map, mcp_prompt = get_mcp_manager().get_tools_for_user(
+        owner_user, user_circles
+    )
+    conn_tools, conn_tool_map, conn_prompt = get_all_connector_tools_for_user(owner_user)
+    if conn_tools:
+        mcp_tools = [*mcp_tools, *conn_tools]
+        mcp_tool_map = {**mcp_tool_map, **conn_tool_map}
+    profile_prompt = get_household_ai_instructions_prompt()
+    reg_tools = tool_registry.list_schemas(allow_capture=allow_capture)
+    reg_labels = tool_registry.tool_labels()
+    reg_prompt = tool_registry.system_prompt_snippets()
+    combined_extra_tools = [*mcp_tools, *reg_tools]
+    combined_tool_labels = {
+        **reg_labels,
+        **{
+            t.namespaced_name: (
+                f"Preparing approval on {t.server_label}: {t.raw_name.replace('_', ' ')}"
+                if t.requires_confirmation
+                else f"Checking {t.server_label}: {t.raw_name.replace('_', ' ')}"
+            )
+            for t in mcp_tool_map.values()
+        },
+    }
+    combined_extra_prompt = "\n\n".join(
+        p for p in (mcp_prompt, conn_prompt, profile_prompt, reg_prompt) if p
+    )
+    return combined_extra_tools, mcp_tool_map, combined_tool_labels, combined_extra_prompt
+
+
 def post_thread_message(
     thread_id: UUID | str,
     owner_user: str,
@@ -1202,15 +1238,11 @@ def post_thread_message(
     collected_pending_actions: list[dict[str, Any]] = []
     collected_meal_plans: list[dict[str, Any]] = []
     default_vis = normalize_circle(merged_tuning.get("visibility"), "household")
-    mcp_tools, mcp_tool_map, mcp_prompt = get_mcp_manager().get_tools_for_user(
-        owner_user, user_circles
+    combined_extra_tools, mcp_tool_map, _, combined_extra_prompt = _collect_chat_tools_and_prompt(
+        owner_user,
+        user_circles,
+        allow_capture=True,
     )
-    conn_tools, conn_tool_map, conn_prompt = get_all_connector_tools_for_user(owner_user)
-    if conn_tools:
-        mcp_tools = [*mcp_tools, *conn_tools]
-        mcp_tool_map = {**mcp_tool_map, **conn_tool_map}
-    profile_prompt = get_household_ai_instructions_prompt()
-    mcp_prompt = "\n\n".join(p for p in (mcp_prompt, conn_prompt, profile_prompt) if p)
     answer, tool_calls_used = llm.answer_with_tools(
         question=question,
         tool_executor=_build_tool_executor(
@@ -1233,8 +1265,8 @@ def post_thread_message(
         tuning=merged_tuning or None,
         current_user=owner_user,
         allow_capture=True,
-        extra_tools=mcp_tools,
-        extra_system_prompt=mcp_prompt,
+        extra_tools=combined_extra_tools,
+        extra_system_prompt=combined_extra_prompt,
     )
 
     assistant_meta: dict[str, Any] = dict(user_meta)
@@ -1349,31 +1381,13 @@ def stream_thread_message(
     collected_pending_actions: list[dict[str, Any]] = []
     collected_meal_plans: list[dict[str, Any]] = []
     default_vis = normalize_circle(merged_tuning.get("visibility"), "household")
-    mcp_tools, mcp_tool_map, mcp_prompt = get_mcp_manager().get_tools_for_user(
-        owner_user, user_circles
+    combined_extra_tools, mcp_tool_map, mcp_tool_labels, combined_extra_prompt = (
+        _collect_chat_tools_and_prompt(
+            owner_user,
+            user_circles,
+            allow_capture=True,
+        )
     )
-    conn_tools, conn_tool_map, conn_prompt = get_all_connector_tools_for_user(owner_user)
-    if conn_tools:
-        mcp_tools = [*mcp_tools, *conn_tools]
-        mcp_tool_map = {**mcp_tool_map, **conn_tool_map}
-    profile_prompt = get_household_ai_instructions_prompt()
-    mcp_prompt = "\n\n".join(p for p in (mcp_prompt, conn_prompt, profile_prompt) if p)
-    reg_tools = tool_registry.list_schemas(allow_capture=True)
-    reg_labels = tool_registry.tool_labels()
-    reg_prompt = tool_registry.system_prompt_snippets()
-    combined_extra_tools = [*mcp_tools, *reg_tools]
-    mcp_tool_labels = {
-        **reg_labels,
-        **{
-            t.namespaced_name: (
-                f"Preparing approval on {t.server_label}: {t.raw_name.replace('_', ' ')}"
-                if t.requires_confirmation
-                else f"Checking {t.server_label}: {t.raw_name.replace('_', ' ')}"
-            )
-            for t in mcp_tool_map.values()
-        },
-    }
-    combined_extra_prompt = "\n\n".join(p for p in (mcp_prompt, reg_prompt) if p)
     answer = ""
     tool_calls_used: list[str] = []
 
