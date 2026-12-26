@@ -19,7 +19,8 @@
 		UtensilsCrossed
 	} from 'lucide-svelte';
 	import { api } from '$lib/api/client';
-	import type { InsightsData, PantryItem, TaskItem } from '$lib/api/types';
+	import type { CalendarEventBrief, InsightsData, PantryItem, TaskItem } from '$lib/api/types';
+	import EmailReaderDrawer from '$lib/components/EmailReaderDrawer.svelte';
 	import { appState } from '$lib/stores/user.svelte';
 	import { formatRelativeDays, formatShortDate, safeHttpUrl } from '$lib/utils/markdown';
 
@@ -52,6 +53,7 @@
 	let collapsed = $state(false);
 	let busyActionId = $state<string | null>(null);
 	let actionToast = $state<string | null>(null);
+	let activeEmailEvent = $state<CalendarEventBrief | null>(null);
 
 	$effect(() => {
 		if (briefingFocused) {
@@ -286,27 +288,40 @@
 								</div>
 								<div class="grid gap-1.5 sm:grid-cols-2">
 									{#each calendarToday.slice(0, 4) as ev, idx (`${ev.title}-${ev.start}-${idx}`)}
-										{@const emailHref = safeHttpUrl(ev.email_url)}
 										{@const calHref = safeHttpUrl(ev.html_link)}
-										{@const primaryHref = ev.has_direct_email && emailHref ? emailHref : calHref || emailHref}
+										{@const canReadEmail = Boolean(ev.has_direct_email || ev.email_query || ev.email_url)}
 										<div
 											class="flex min-w-0 items-start justify-between gap-2 rounded-xl border border-stone-200/70 bg-white/80 px-2.5 py-2 dark:border-stone-800 dark:bg-stone-900/50"
 										>
 											<div class="min-w-0 flex-1">
-												{#if primaryHref}
+												{#if ev.has_direct_email && canReadEmail}
+													<button
+														type="button"
+														onclick={() => (activeEmailEvent = ev)}
+														title="View source email in Krakari"
+														class="block w-full truncate text-left text-xs font-medium text-stone-900 transition hover:text-sky-700 hover:underline dark:text-stone-100 dark:hover:text-sky-300"
+													>
+														{ev.title}
+													</button>
+												{:else if calHref}
 													<a
-														href={primaryHref}
+														href={calHref}
 														target="_blank"
 														rel="noopener noreferrer"
-														title={ev.has_direct_email && emailHref
-															? 'Open source email in Gmail'
-															: calHref
-																? 'Open event in Google Calendar'
-																: 'Search related email in Gmail'}
+														title="Open event in Google Calendar"
 														class="block truncate text-xs font-medium text-stone-900 transition hover:text-sky-700 hover:underline dark:text-stone-100 dark:hover:text-sky-300"
 													>
 														{ev.title}
 													</a>
+												{:else if canReadEmail}
+													<button
+														type="button"
+														onclick={() => (activeEmailEvent = ev)}
+														title="Find related email in Krakari"
+														class="block w-full truncate text-left text-xs font-medium text-stone-900 transition hover:text-sky-700 hover:underline dark:text-stone-100 dark:hover:text-sky-300"
+													>
+														{ev.title}
+													</button>
 												{:else}
 													<p class="truncate text-xs font-medium text-stone-900 dark:text-stone-100">
 														{ev.title}
@@ -320,17 +335,16 @@
 												</p>
 											</div>
 											<div class="flex shrink-0 items-center gap-1">
-												{#if emailHref}
-													<a
-														href={emailHref}
-														target="_blank"
-														rel="noopener noreferrer"
+												{#if canReadEmail}
+													<button
+														type="button"
+														onclick={() => (activeEmailEvent = ev)}
 														title={ev.has_direct_email
-															? 'Open source email in Gmail'
-															: 'Find related email in Gmail'}
+															? 'Read source email in Krakari'
+															: 'Find related email in Krakari'}
 														aria-label={ev.has_direct_email
-															? `Open email for ${ev.title} in Gmail`
-															: `Search Gmail for ${ev.title}`}
+															? `Read email for ${ev.title}`
+															: `Find email for ${ev.title}`}
 														class="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium transition {ev.has_direct_email
 															? 'bg-amber-100/90 text-amber-900 hover:bg-amber-200/80 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/30'
 															: 'border border-stone-200/90 text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:border-stone-700 dark:text-stone-400 dark:hover:bg-stone-800'}"
@@ -339,7 +353,7 @@
 														{#if ev.has_direct_email}
 															<span>Email</span>
 														{/if}
-													</a>
+													</button>
 												{/if}
 												{#if calHref}
 													<a
@@ -625,3 +639,5 @@
 		{/if}
 	{/if}
 </section>
+
+<EmailReaderDrawer event={activeEmailEvent} onClose={() => (activeEmailEvent = null)} />
