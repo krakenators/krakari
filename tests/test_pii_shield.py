@@ -441,3 +441,108 @@ def test_tool_calls_rehydrate_for_local_tools_only_and_stream_split_chunks(monke
         assert "123-45-6789" not in json.dumps(final_ev["tool_calls_used"])
     finally:
         get_settings.cache_clear()
+
+
+def test_redacts_street_addresses_dob_dl_by_default_without_false_positives():
+    sample = (
+        "Patient lives at 742 Evergreen Terrace, Springfield, IL 62704 "
+        "and works near 1600 Pennsylvania Ave NW, Washington, DC 20500 or 410 Oakwood Ct Apt 3B. "
+        "DOB: 1988-07-14, Date of Birth: July 14, 1988. "
+        "Driver's License #: D1234567 and DL: T45-678-901."
+    )
+    redacted, tmap = redact_text(sample)
+
+    for secret in [
+        "742 Evergreen Terrace, Springfield, IL 62704",
+        "1600 Pennsylvania Ave NW, Washington, DC 20500",
+        "410 Oakwood Ct Apt 3B",
+        "1988-07-14",
+        "July 14, 1988",
+        "D1234567",
+        "T45-678-901",
+    ]:
+        assert secret not in redacted
+
+    assert "[ADDR_1]" in redacted
+    assert "[ADDR_2]" in redacted
+    assert "[ADDR_3]" in redacted
+    assert "[DOB_1]" in redacted
+    assert "[DL_1]" in redacted
+    assert "[DL_2]" in redacted
+    assert tmap.rehydrate(redacted) == sample
+
+    # Benign text with Dr. titles, years, and measurements must not trigger address/DL/DOB false positives
+    for benign in [
+        "Paid $500 to Dr. Smith on 2026-12-24 for checkup.",
+        "Call Dr. Ortiz at (703) 555-0194 or email clinic@example.com.",
+        "In 2026 Way forward is clear; driver's license renewal reminder.",
+        "Bake 12 oz chicken for 30 minutes at 350 degrees.",
+    ]:
+        out, btmap = redact_text(benign)
+        assert out == benign
+        assert not btmap.has_tokens
+
+
+def test_opt_in_phone_email_and_custom_terms_and_category_toggles():
+    sample = "Reach Alex at (703) 555-0194 or alex@example.com; Gate Code 4829 at 742 Evergreen Terrace."
+
+    # Default: street address masked, phone & email preserved
+    default_out, default_map = redact_text(sample)
+    assert "[ADDR_1]" in default_out
+    assert "(703) 555-0194" in default_out
+    assert "alex@example.com" in default_out
+    assert "Gate Code 4829" in default_out
+    assert default_map.rehydrate(default_out) == sample
+
+    # Opt-in strict mode + custom terms
+    strict_out, strict_map = redact_text(
+        sample,
+        categories={"phone_numbers": True, "email_addresses": True, "street_addresses": True},
+        custom_terms=["Gate Code 4829"],
+    )
+    assert "(703) 555-0194" not in strict_out
+    assert "alex@example.com" not in strict_out
+    assert "Gate Code 4829" not in strict_out
+    assert "742 Evergreen Terrace" not in strict_out
+    assert "[PHONE_1]" in strict_out
+    assert "[EMAIL_1]" in strict_out
+    assert "[SECRET_1]" in strict_out
+    assert "[ADDR_1]" in strict_out
+    assert strict_map.rehydrate(strict_out) == sample
+
+    # Disabling street_addresses leaves addresses intact
+    no_addr_out, _ = redact_text(
+        "Office at 123 Main St.",
+        categories={"street_addresses": False},
+    )
+    assert no_addr_out == "Office at 123 Main St."
+
+
+def test_admin_pii_shield_config_endpoints_require_admin():
+    from fastapi import HTTPException
+    from app.auth import UserContext
+    from app.routers.ai_config import (
+        PIIShieldConfigUpdate,
+        api_get_pii_shield_config,
+        api_update_pii_shield_config,
+    )
+
+    non_admin = UserContext(username="Kid", circles=["household"], is_admin=False)
+    admin = UserContext(username="Parent", circles=["household", "parents"], is_admin=True)
+
+    with pytest.raises(HTTPException) as exc:
+        api_get_pii_shield_config(user=non_admin)
+    assert exc.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc2:
+        api_update_pii_shield_config(PIIShieldConfigUpdate(categories={"phone_numbers": True}), user=non_admin)
+    assert exc2.value.status_code == 403
+
+    cfg = api_get_pii_shield_config(user=admin)
+    assert cfg["categories"]["street_addresses"] is True
+    assert cfg["categories"]["phone_numbers"] is False
+
+    # Unknown category key returns 422
+    with pytest.raises(HTTPException) as exc3:
+        api_update_pii_shield_config(PIIShieldConfigUpdate(categories={"bogus_key": True}), user=admin)
+    assert exc3.value.status_code == 422

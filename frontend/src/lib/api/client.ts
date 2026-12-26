@@ -26,6 +26,7 @@ import type {
 	PantryItem,
 	PantryLocation,
 	PantryStatus,
+	PIIShieldConfig,
 	QueueActivityResponse,
 	RecipeSummary,
 	ResolvedObjectLink,
@@ -1250,6 +1251,24 @@ export const api = {
 			method: 'POST',
 			body: JSON.stringify(payload ?? {})
 		});
+	},
+
+	getPiiShieldConfig(): Promise<PIIShieldConfig> {
+		return apiFetch<PIIShieldConfig>('/api/ai/pii-shield');
+	},
+
+	updatePiiShieldConfig(payload: {
+		categories: Record<string, boolean>;
+		custom_terms: string[];
+	}): Promise<PIIShieldConfig> {
+		return apiFetch<PIIShieldConfig>('/api/ai/pii-shield', {
+			method: 'PUT',
+			body: JSON.stringify(payload)
+		});
+	},
+
+	resetPiiShieldConfig(): Promise<PIIShieldConfig> {
+		return apiFetch<PIIShieldConfig>('/api/ai/pii-shield', { method: 'DELETE' });
 	},
 
 	// --- Generalized Internal Object Links & Context Dossiers (Phase 4C) ---

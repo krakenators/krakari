@@ -4,6 +4,7 @@
 	import AdminConnectorsCard from '$lib/components/AdminConnectorsCard.svelte';
 	import AIProviderSettingsCard from '$lib/components/AIProviderSettingsCard.svelte';
 	import HouseholdProfileCard from '$lib/components/HouseholdProfileCard.svelte';
+	import PIIShieldSettingsCard from '$lib/components/PIIShieldSettingsCard.svelte';
 	import type { HouseholdConfig } from '$lib/api/types';
 	import { appState } from '$lib/stores/user.svelte';
 
@@ -126,7 +127,7 @@
 					</h1>
 				</div>
 				<p class="mt-0.5 text-sm text-stone-500 dark:text-stone-400">
-					Manage household profile, members, circles, connection health, and AI provider routing.
+					Manage household profile, members, circles, connection health, privacy masking, and AI provider routing.
 				</p>
 			</div>
 			{#if toast}
@@ -215,6 +216,9 @@
 					</form>
 				</section>
 			{/if}
+
+			<!-- Privacy Shield Outbound LLM Masking Controls -->
+			<PIIShieldSettingsCard />
 
 			<!-- BYO AI Provider & Capability-Driven Model Routing -->
 			<AIProviderSettingsCard />
