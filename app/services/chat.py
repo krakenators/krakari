@@ -926,6 +926,7 @@ def _build_tool_executor(
                     tool_name=mcp_tool.raw_name,
                     arguments=args,
                     current_user=current_user or get_settings().default_user,
+                    user_circles=user_circles,
                 )
             else:
                 mcp_result = get_mcp_manager().call_tool(
@@ -1169,7 +1170,9 @@ def _collect_chat_tools_and_prompt(
     mcp_tools, mcp_tool_map, mcp_prompt = get_mcp_manager().get_tools_for_user(
         owner_user, user_circles
     )
-    conn_tools, conn_tool_map, conn_prompt = get_all_connector_tools_for_user(owner_user)
+    conn_tools, conn_tool_map, conn_prompt = get_all_connector_tools_for_user(
+        owner_user, user_circles=user_circles
+    )
     if conn_tools:
         mcp_tools = [*mcp_tools, *conn_tools]
         mcp_tool_map = {**mcp_tool_map, **conn_tool_map}

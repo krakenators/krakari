@@ -191,6 +191,7 @@ def approve_pending_action(
                 tool_name=action["tool_name"],
                 arguments=action.get("arguments") or {},
                 current_user=owner_user,
+                user_circles=user_circles,
             )
         else:
             result = manager.call_tool(

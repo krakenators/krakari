@@ -24,12 +24,13 @@ from urllib.parse import urlencode
 import httpx
 
 from app.config import get_settings
-from app.db import get_conn
+from app.db import get_conn, is_pool_initialized
 from app.services.app_settings import (
     decrypt_secret,
     encrypt_secret,
     get_or_create_action_secret,
 )
+from app.services.household import normalize_circle, resolve_user_circles, shared_circles_for_sql
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +155,7 @@ class GoogleConnectorProvider:
             "response_type": "code",
             "scope": settings.google_oauth_scopes.strip(),
             "access_type": "offline",
-            "prompt": "consent",
+            "prompt": "select_account consent",
             "include_granted_scopes": "true",
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
@@ -247,10 +248,15 @@ class GoogleConnectorProvider:
 
         return test_google_connector(username)
 
-    def get_tools(self, username: str) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+    def get_tools(
+        self,
+        username: str,
+        *,
+        user_circles: list[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
         from app.services.google_connector import get_connector_tools_for_user
 
-        return get_connector_tools_for_user(username)
+        return get_connector_tools_for_user(username, user_circles=user_circles)
 
     def call_tool(
         self,
@@ -258,6 +264,7 @@ class GoogleConnectorProvider:
         tool_name: str,
         arguments: dict[str, Any],
         current_user: str,
+        user_circles: list[str] | None = None,
     ) -> dict[str, Any]:
         from app.services.google_connector import call_connector_tool
 
@@ -266,6 +273,7 @@ class GoogleConnectorProvider:
             tool_name=tool_name,
             arguments=arguments,
             current_user=current_user,
+            user_circles=user_circles,
         )
 
     def get_briefing_items(
@@ -273,10 +281,15 @@ class GoogleConnectorProvider:
         *,
         username: str | None,
         reference_date: date | None = None,
+        user_circles: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         from app.services.google_connector import get_google_calendar_today
 
-        return get_google_calendar_today(username=username, reference_date=reference_date)
+        return get_google_calendar_today(
+            username=username,
+            reference_date=reference_date,
+            user_circles=user_circles,
+        )
 
 
 _CONNECTOR_PROVIDERS: dict[str, ConnectorProvider] = {
@@ -363,40 +376,42 @@ def build_callback_url(provider: str, request_base_url: str | None = None) -> st
     return f"{base}/api/connectors/{provider}/callback"
 
 
-def default_connector_config(provider: str) -> dict[str, Any]:
+def default_connector_config(provider: str, *, scope: str = "personal") -> dict[str, Any]:
     pid = provider.strip().lower()
+    clean_scope = (scope or "personal").strip().lower()
+    default_vis = "private" if clean_scope == "personal" else normalize_circle(clean_scope, "household")
     if pid == "google":
         return {
             "sync_enabled": False,
             "gmail_label": "Krakari",
             "gmail_query": "",
-            "default_visibility": "private",
+            "default_visibility": default_vis,
             "sync_attachments": True,
             "drop_promotions": True,
             "max_daily_ingests": 50,
             "poll_interval_minutes": 15,
         }
-    return {"sync_enabled": False, "default_visibility": "private", "poll_interval_minutes": 15}
+    return {"sync_enabled": False, "default_visibility": default_vis, "poll_interval_minutes": 15}
 
 
-def _merge_config(provider: str, saved: Any) -> dict[str, Any]:
-    merged = default_connector_config(provider)
+def _merge_config(provider: str, saved: Any, *, scope: str = "personal") -> dict[str, Any]:
+    merged = default_connector_config(provider, scope=scope)
     if isinstance(saved, dict):
         merged.update(saved)
     return merged
 
 
 def list_user_connectors(username: str, request_base_url: str | None = None) -> list[dict[str, Any]]:
-    """Return all registered connector providers along with `username`'s connection status."""
+    """Return all registered connector providers along with `username`'s personal connection status."""
     rows_by_provider: dict[str, dict[str, Any]] = {}
     try:
         with get_conn() as conn:
             rows = conn.execute(
                 """
-                SELECT provider, status, account_email, account_name, scopes,
-                       config, sync_cursor, expires_at, updated_at
+                SELECT id, provider, status, account_email, account_name, scopes,
+                       config, sync_cursor, expires_at, updated_at, scope, label
                 FROM user_connectors
-                WHERE lower(username) = lower(%s)
+                WHERE lower(username) = lower(%s) AND scope = 'personal'
                 """,
                 (username,),
             ).fetchall()
@@ -410,6 +425,7 @@ def list_user_connectors(username: str, request_base_url: str | None = None) -> 
         row = rows_by_provider.get(pid)
         results.append(
             {
+                "id": str(row["id"]) if row and row.get("id") else None,
                 "provider": pid,
                 "display_name": impl.display_name,
                 "description": impl.description,
@@ -418,10 +434,12 @@ def list_user_connectors(username: str, request_base_url: str | None = None) -> 
                 "callback_url": build_callback_url(pid, request_base_url),
                 "status": row["status"] if row else "disconnected",
                 "connected": bool(row and row["status"] == "connected"),
+                "scope": "personal",
+                "label": row.get("label") if row else None,
                 "account_email": row.get("account_email") if row else None,
                 "account_name": row.get("account_name") if row else None,
                 "scopes": list(row.get("scopes") or []) if row else [],
-                "config": _merge_config(pid, row.get("config") if row else None),
+                "config": _merge_config(pid, row.get("config") if row else None, scope="personal"),
                 "sync_cursor": dict(row.get("sync_cursor") or {}) if row else {},
                 "expires_at": (
                     row["expires_at"].isoformat()
@@ -438,8 +456,65 @@ def list_user_connectors(username: str, request_base_url: str | None = None) -> 
     return results
 
 
+def list_shared_connectors_for_user(
+    username: str,
+    user_circles: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return read-only metadata for shared household/circle connectors accessible to `username`.
+
+    Security guarantee: NEVER selects or returns `encrypted_tokens`.
+    """
+    circles = shared_circles_for_sql(
+        user_circles if user_circles is not None else resolve_user_circles(username)[0]
+    )
+    if not circles:
+        return []
+    try:
+        with get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, username, provider, scope, label, status, account_email, account_name,
+                       scopes, config, sync_cursor, expires_at, updated_at
+                FROM user_connectors
+                WHERE scope <> 'personal' AND scope = ANY(%s::text[])
+                ORDER BY provider ASC, lower(COALESCE(label, account_email, '')) ASC
+                """,
+                (circles,),
+            ).fetchall()
+    except Exception as exc:
+        logger.debug("shared user_connectors query unavailable: %s", exc)
+        return []
+
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        pid = str(r["provider"]).lower()
+        row_scope = str(r.get("scope") or "household").lower()
+        out.append(
+            {
+                "id": str(r["id"]),
+                "connected_by": r["username"],
+                "provider": pid,
+                "scope": row_scope,
+                "label": r.get("label"),
+                "status": r["status"],
+                "connected": r["status"] == "connected",
+                "account_email": r.get("account_email"),
+                "account_name": r.get("account_name"),
+                "scopes": list(r.get("scopes") or []),
+                "config": _merge_config(pid, r.get("config"), scope=row_scope),
+                "sync_cursor": dict(r.get("sync_cursor") or {}),
+                "updated_at": (
+                    r["updated_at"].isoformat()
+                    if isinstance(r.get("updated_at"), datetime)
+                    else None
+                ),
+            }
+        )
+    return out
+
+
 def list_all_connectors_admin() -> list[dict[str, Any]]:
-    """Return metadata-only connector health rows across all household members.
+    """Return metadata-only connector health rows across all household & personal accounts.
 
     Security guarantee: NEVER selects or returns `encrypted_tokens`, OAuth tokens,
     or private email/calendar contents.
@@ -447,25 +522,30 @@ def list_all_connectors_admin() -> list[dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute(
             """
-            SELECT username, provider, status, account_email, account_name,
+            SELECT id, username, provider, scope, label, status, account_email, account_name,
                    scopes, config, sync_cursor, expires_at, updated_at
             FROM user_connectors
-            ORDER BY lower(username) ASC, provider ASC
+            ORDER BY CASE WHEN scope <> 'personal' THEN 0 ELSE 1 END ASC,
+                     lower(username) ASC, provider ASC
             """
         ).fetchall()
     out: list[dict[str, Any]] = []
     for r in rows:
         pid = str(r["provider"]).lower()
+        row_scope = str(r.get("scope") or "personal").lower()
         out.append(
             {
+                "id": str(r["id"]) if r.get("id") is not None else None,
                 "username": r["username"],
                 "provider": pid,
+                "scope": row_scope,
+                "label": r.get("label"),
                 "status": r["status"],
                 "connected": r["status"] == "connected",
                 "account_email": r.get("account_email"),
                 "account_name": r.get("account_name"),
                 "scopes": list(r.get("scopes") or []),
-                "config": _merge_config(pid, r.get("config")),
+                "config": _merge_config(pid, r.get("config"), scope=row_scope),
                 "sync_cursor": dict(r.get("sync_cursor") or {}),
                 "expires_at": (
                     r["expires_at"].isoformat()
@@ -482,13 +562,13 @@ def list_all_connectors_admin() -> list[dict[str, Any]]:
     return out
 
 
-def update_connector_config(username: str, provider: str, patch: dict[str, Any]) -> dict[str, Any]:
-    """Update non-secret sync policy metadata (`config` JSONB) for `username`'s connector."""
-    pid = provider.strip().lower()
-    row = _load_connector_row(username, pid)
-    if not row:
-        raise ValueError(f"Connector '{pid}' is not connected for this user.")
-
+def _apply_config_patch(
+    pid: str,
+    existing_cfg: Any,
+    patch: dict[str, Any],
+    *,
+    scope: str = "personal",
+) -> dict[str, Any]:
     allowed_keys = {
         "sync_enabled",
         "gmail_label",
@@ -499,7 +579,7 @@ def update_connector_config(username: str, provider: str, patch: dict[str, Any])
         "max_daily_ingests",
         "poll_interval_minutes",
     }
-    current = _merge_config(pid, row.get("config"))
+    current = _merge_config(pid, existing_cfg, scope=scope)
     for k, v in patch.items():
         if k not in allowed_keys or v is None:
             continue
@@ -510,11 +590,20 @@ def update_connector_config(username: str, provider: str, patch: dict[str, Any])
         elif k == "poll_interval_minutes":
             current[k] = max(5, min(1440, int(v)))
         elif k == "default_visibility":
-            vis = str(v).strip().lower()
-            current[k] = vis if vis in ("private", "household", "parents") else "private"
+            current[k] = normalize_circle(str(v), "private" if scope == "personal" else scope)
         else:
             current[k] = str(v).strip()[:160]
+    return current
 
+
+def update_connector_config(username: str, provider: str, patch: dict[str, Any]) -> dict[str, Any]:
+    """Update non-secret sync policy metadata (`config` JSONB) for `username`'s personal connector."""
+    pid = provider.strip().lower()
+    row = _load_connector_row(username, pid)
+    if not row:
+        raise ValueError(f"Connector '{pid}' is not connected for this user.")
+
+    current = _apply_config_patch(pid, row.get("config"), patch, scope="personal")
     with get_conn() as conn:
         conn.execute(
             """
@@ -528,17 +617,63 @@ def update_connector_config(username: str, provider: str, patch: dict[str, Any])
     return current
 
 
+def update_connector_config_by_id(connector_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+    """Admin update for sync policy, target circle `scope`, and display `label` by connector UUID."""
+    row = _load_connector_by_id(connector_id)
+    if not row:
+        raise ValueError("Connector not found.")
+    pid = str(row["provider"]).lower()
+    row_scope = str(row.get("scope") or "personal").lower()
+    new_scope = row_scope
+    if row_scope != "personal" and patch.get("scope") is not None:
+        candidate = normalize_circle(str(patch["scope"]), "household")
+        if candidate == "private":
+            raise ValueError("Shared connector scope must be a shared circle (e.g. 'household' or 'parents').")
+        new_scope = candidate
+    new_label = row.get("label")
+    if "label" in patch and patch["label"] is not None:
+        cleaned_lbl = str(patch["label"]).strip()[:80]
+        new_label = cleaned_lbl or None
+
+    current = _apply_config_patch(pid, row.get("config"), patch, scope=new_scope)
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE user_connectors
+            SET scope = %s, label = %s, config = %s::jsonb, updated_at = now()
+            WHERE id = %s::uuid
+            """,
+            (new_scope, new_label, json.dumps(current), str(row["id"])),
+        )
+        conn.commit()
+    return {"id": str(row["id"]), "scope": new_scope, "label": new_label, "config": current}
+
+
 def update_connector_sync_cursor(username: str, provider: str, cursor: dict[str, Any]) -> None:
-    """Persist incremental sync cursor metadata (`sync_cursor` JSONB)."""
+    """Persist incremental sync cursor metadata (`sync_cursor` JSONB) for a personal connector."""
     pid = provider.strip().lower()
     with get_conn() as conn:
         conn.execute(
             """
             UPDATE user_connectors
             SET sync_cursor = %s::jsonb, updated_at = now()
-            WHERE lower(username) = lower(%s) AND provider = %s
+            WHERE lower(username) = lower(%s) AND provider = %s AND scope = 'personal'
             """,
             (json.dumps(cursor), username, pid),
+        )
+        conn.commit()
+
+
+def update_connector_sync_cursor_by_id(connector_id: str, cursor: dict[str, Any]) -> None:
+    """Persist incremental sync cursor metadata (`sync_cursor` JSONB) by connector UUID."""
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE user_connectors
+            SET sync_cursor = %s::jsonb, updated_at = now()
+            WHERE id = %s::uuid
+            """,
+            (json.dumps(cursor), str(connector_id)),
         )
         conn.commit()
 
@@ -548,6 +683,9 @@ def build_authorize_url(
     username: str,
     provider: str,
     request_base_url: str | None = None,
+    scope: str = "personal",
+    label: str | None = None,
+    return_to: str = "/settings",
 ) -> str:
     """Create an OAuth 2.0 + PKCE authorization URL with a signed state token."""
     pid = provider.strip().lower()
@@ -555,17 +693,28 @@ def build_authorize_url(
     if impl is None:
         raise ValueError(f"Unsupported connector provider: {provider}")
 
+    clean_scope = (scope or "personal").strip().lower()
+    if clean_scope != "personal":
+        clean_scope = normalize_circle(clean_scope, "household")
+        if clean_scope == "private":
+            clean_scope = "household"
+
+    safe_return = "/admin" if str(return_to or "").strip() == "/admin" else "/settings"
     redirect_uri = build_callback_url(pid, request_base_url)
     verifier, challenge = _pkce_pair()
-    state = _sign_oauth_state(
-        {
-            "u": username.strip(),
-            "p": pid,
-            "cv": verifier,
-            "ru": redirect_uri,
-            "exp": int(time.time()) + 600,
-        }
-    )
+    state_payload: dict[str, Any] = {
+        "u": username.strip(),
+        "p": pid,
+        "sc": clean_scope,
+        "rt": safe_return,
+        "cv": verifier,
+        "ru": redirect_uri,
+        "exp": int(time.time()) + 600,
+    }
+    clean_label = (label or "").strip()[:80]
+    if clean_label:
+        state_payload["lbl"] = clean_label
+    state = _sign_oauth_state(state_payload)
     return impl.authorize_url(
         redirect_uri=redirect_uri,
         state=state,
@@ -579,6 +728,7 @@ def complete_oauth_callback(
     provider: str,
     code: str,
     state: str,
+    is_admin: bool = False,
 ) -> dict[str, Any]:
     """Validate OAuth state, exchange authorization code + PKCE verifier, and store encrypted tokens."""
     pid = provider.strip().lower()
@@ -592,6 +742,16 @@ def complete_oauth_callback(
     if str(parsed.get("u", "")).lower() != username.strip().lower():
         raise ValueError("OAuth state user mismatch. Please reconnect while signed in as the same user.")
 
+    target_scope = str(parsed.get("sc") or "personal").strip().lower()
+    if target_scope != "personal":
+        if not is_admin:
+            raise ValueError("Admin privileges required to connect a shared household account.")
+        target_scope = normalize_circle(target_scope, "household")
+        if target_scope == "private":
+            target_scope = "household"
+    target_label = str(parsed.get("lbl") or "").strip()[:80] or None
+    return_to = "/admin" if str(parsed.get("rt") or "") == "/admin" or target_scope != "personal" else "/settings"
+
     exchanged = impl.exchange_code(
         code=code,
         code_verifier=str(parsed["cv"]),
@@ -603,9 +763,16 @@ def complete_oauth_callback(
     if not access_token:
         raise ValueError(f"Provider '{pid}' did not return an access token.")
 
+    account_email = exchanged.get("account_email")
+    account_name = exchanged.get("account_name")
+
     # Preserve existing refresh_token if the provider omitted one on re-consent
     if not refresh_token:
-        existing = _load_connector_row(username, pid)
+        existing = (
+            _load_connector_row(username, pid)
+            if target_scope == "personal"
+            else _load_shared_connector_by_email(pid, account_email)
+        )
         if existing:
             try:
                 old_tok = json.loads(decrypt_secret(existing["encrypted_tokens"]))
@@ -613,8 +780,6 @@ def complete_oauth_callback(
             except Exception:
                 pass
 
-    account_email = exchanged.get("account_email")
-    account_name = exchanged.get("account_name")
     scopes = list(exchanged.get("scopes") or [])
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(60, expires_in))
     encrypted = encrypt_secret(
@@ -628,29 +793,68 @@ def complete_oauth_callback(
     )
 
     with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO user_connectors (
-                username, provider, status, account_email, account_name,
-                scopes, encrypted_tokens, expires_at, updated_at
+        if target_scope == "personal":
+            conn.execute(
+                """
+                INSERT INTO user_connectors (
+                    username, provider, status, account_email, account_name,
+                    scopes, encrypted_tokens, expires_at, scope, updated_at
+                )
+                VALUES (%s, %s, 'connected', %s, %s, %s, %s, %s, 'personal', now())
+                ON CONFLICT (lower(username), provider) WHERE scope = 'personal' DO UPDATE SET
+                    status = 'connected',
+                    account_email = COALESCE(EXCLUDED.account_email, user_connectors.account_email),
+                    account_name = COALESCE(EXCLUDED.account_name, user_connectors.account_name),
+                    scopes = EXCLUDED.scopes,
+                    encrypted_tokens = EXCLUDED.encrypted_tokens,
+                    expires_at = EXCLUDED.expires_at,
+                    updated_at = now()
+                """,
+                (username.strip(), pid, account_email, account_name, scopes, encrypted, expires_at),
             )
-            VALUES (%s, %s, 'connected', %s, %s, %s, %s, %s, now())
-            ON CONFLICT (username, provider) DO UPDATE SET
-                status = 'connected',
-                account_email = COALESCE(EXCLUDED.account_email, user_connectors.account_email),
-                account_name = COALESCE(EXCLUDED.account_name, user_connectors.account_name),
-                scopes = EXCLUDED.scopes,
-                encrypted_tokens = EXCLUDED.encrypted_tokens,
-                expires_at = EXCLUDED.expires_at,
-                updated_at = now()
-            """,
-            (username.strip(), pid, account_email, account_name, scopes, encrypted, expires_at),
-        )
+        else:
+            default_cfg = json.dumps(default_connector_config(pid, scope=target_scope))
+            conn.execute(
+                """
+                INSERT INTO user_connectors (
+                    username, provider, status, account_email, account_name,
+                    scopes, encrypted_tokens, expires_at, scope, label, config, updated_at
+                )
+                VALUES (%s, %s, 'connected', %s, %s, %s, %s, %s, %s, %s, %s::jsonb, now())
+                ON CONFLICT (provider, lower(account_email))
+                    WHERE scope <> 'personal' AND account_email IS NOT NULL
+                DO UPDATE SET
+                    username = EXCLUDED.username,
+                    status = 'connected',
+                    scope = EXCLUDED.scope,
+                    label = COALESCE(EXCLUDED.label, user_connectors.label),
+                    account_name = COALESCE(EXCLUDED.account_name, user_connectors.account_name),
+                    scopes = EXCLUDED.scopes,
+                    encrypted_tokens = EXCLUDED.encrypted_tokens,
+                    expires_at = EXCLUDED.expires_at,
+                    updated_at = now()
+                """,
+                (
+                    username.strip(),
+                    pid,
+                    account_email,
+                    account_name,
+                    scopes,
+                    encrypted,
+                    expires_at,
+                    target_scope,
+                    target_label,
+                    default_cfg,
+                ),
+            )
         conn.commit()
 
     return {
         "provider": pid,
         "status": "connected",
+        "scope": target_scope,
+        "label": target_label,
+        "return_to": return_to,
         "account_email": account_email,
         "account_name": account_name,
         "scopes": scopes,
@@ -662,10 +866,10 @@ def _load_connector_row(username: str, provider: str) -> dict[str, Any] | None:
         with get_conn() as conn:
             row = conn.execute(
                 """
-                SELECT id, username, provider, status, account_email, account_name,
+                SELECT id, username, provider, scope, label, status, account_email, account_name,
                        scopes, encrypted_tokens, config, sync_cursor, expires_at
                 FROM user_connectors
-                WHERE lower(username) = lower(%s) AND provider = %s
+                WHERE lower(username) = lower(%s) AND provider = %s AND scope = 'personal'
                 """,
                 (username, provider),
             ).fetchone()
@@ -674,17 +878,52 @@ def _load_connector_row(username: str, provider: str) -> dict[str, Any] | None:
         return None
 
 
-def get_valid_access_token(username: str, provider: str = "google") -> tuple[str, dict[str, Any]] | None:
-    """Return a fresh `(access_token, row)` for `username`, auto-refreshing if near expiry."""
-    pid = provider.strip().lower()
-    row = _load_connector_row(username, pid)
-    if not row or row.get("status") != "connected":
+def _load_shared_connector_by_email(provider: str, account_email: str | None) -> dict[str, Any] | None:
+    if not account_email:
+        return None
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT id, username, provider, scope, label, status, account_email, account_name,
+                       scopes, encrypted_tokens, config, sync_cursor, expires_at
+                FROM user_connectors
+                WHERE provider = %s AND scope <> 'personal' AND lower(account_email) = lower(%s)
+                LIMIT 1
+                """,
+                (provider, account_email),
+            ).fetchone()
+        return dict(row) if row else None
+    except Exception:
         return None
 
+
+def _load_connector_by_id(connector_id: str) -> dict[str, Any] | None:
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT id, username, provider, scope, label, status, account_email, account_name,
+                       scopes, encrypted_tokens, config, sync_cursor, expires_at
+                FROM user_connectors
+                WHERE id = %s::uuid
+                """,
+                (str(connector_id),),
+            ).fetchone()
+        return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def _refresh_or_get_token_for_row(row: dict[str, Any] | None) -> tuple[str, dict[str, Any]] | None:
+    if not row or row.get("status") != "connected":
+        return None
+    pid = str(row.get("provider") or "google").strip().lower()
+    owner_label = str(row.get("account_email") or row.get("username") or row.get("id") or "unknown")
     try:
         tokens = json.loads(decrypt_secret(row["encrypted_tokens"]))
     except Exception as exc:
-        logger.warning("Failed to decrypt %s connector payload for %s (%s)", pid, username, type(exc).__name__)
+        logger.warning("Failed to decrypt %s connector payload for %s (%s)", pid, owner_label, type(exc).__name__)
         return None
 
     access_token = str(tokens.get("access_token") or "")
@@ -742,25 +981,98 @@ def get_valid_access_token(username: str, provider: str = "google") -> tuple[str
             conn.commit()
         return new_access, row
     except Exception as exc:
-        logger.warning("%s OAuth refresh exception for %s (%s)", pid, username, type(exc).__name__)
+        logger.warning("%s OAuth refresh exception for %s (%s)", pid, owner_label, type(exc).__name__)
         return None
 
 
+def get_valid_access_token(username: str, provider: str = "google") -> tuple[str, dict[str, Any]] | None:
+    """Return a fresh `(access_token, row)` for `username`'s personal connector."""
+    pid = provider.strip().lower()
+    return _refresh_or_get_token_for_row(_load_connector_row(username, pid))
+
+
+def get_valid_access_token_by_id(connector_id: str) -> tuple[str, dict[str, Any]] | None:
+    """Return a fresh `(access_token, row)` for any connector by UUID."""
+    return _refresh_or_get_token_for_row(_load_connector_by_id(connector_id))
+
+
+def get_shared_connector_tokens(
+    provider: str = "google",
+    *,
+    username: str | None = None,
+    user_circles: list[str] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Return fresh `(access_token, row)` pairs for all connected shared accounts accessible to `user_circles`."""
+    if not is_pool_initialized():
+        return []
+    pid = provider.strip().lower()
+    if user_circles is not None:
+        circles = shared_circles_for_sql(user_circles)
+    elif username:
+        circles = shared_circles_for_sql(resolve_user_circles(username)[0])
+    else:
+        circles = ["household"]
+    if not circles:
+        return []
+    try:
+        with get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, username, provider, scope, label, status, account_email, account_name,
+                       scopes, encrypted_tokens, config, sync_cursor, expires_at
+                FROM user_connectors
+                WHERE provider = %s AND scope <> 'personal' AND status = 'connected'
+                  AND scope = ANY(%s::text[])
+                ORDER BY lower(COALESCE(label, account_email, '')) ASC
+                """,
+                (pid, circles),
+            ).fetchall()
+    except Exception:
+        return []
+    out: list[tuple[str, dict[str, Any]]] = []
+    for r in rows:
+        pair = _refresh_or_get_token_for_row(dict(r))
+        if pair:
+            out.append(pair)
+    return out
+
+
 def test_connector(username: str, provider: str) -> dict[str, Any]:
-    """Run the registered provider's connection health check for `username`."""
+    """Run the registered provider's connection health check for `username`'s personal connector."""
     impl = get_connector_provider(provider)
     if impl is None:
         raise ValueError(f"Unsupported connector provider: {provider}")
     return impl.test_connection(username)
 
 
+def test_connector_by_id(connector_id: str) -> dict[str, Any]:
+    """Run health check for any personal or shared connector by UUID."""
+    row = _load_connector_by_id(connector_id)
+    if not row:
+        raise ValueError("Connector not found.")
+    pid = str(row["provider"]).lower()
+    if pid == "google":
+        from app.services.google_connector import test_google_connector_by_id
+
+        return test_google_connector_by_id(connector_id)
+    return test_connector(str(row["username"]), pid)
+
+
 def disconnect_connector(username: str, provider: str) -> bool:
-    """Best-effort revoke OAuth token at provider and delete the user's connector row."""
+    """Best-effort revoke OAuth token at provider and delete the user's personal connector row."""
     pid = provider.strip().lower()
     row = _load_connector_row(username, pid)
     if not row:
         return False
+    return disconnect_connector_by_id(str(row["id"]))
 
+
+def disconnect_connector_by_id(connector_id: str) -> bool:
+    """Best-effort revoke OAuth token at provider and delete a connector row by UUID."""
+    row = _load_connector_by_id(connector_id)
+    if not row:
+        return False
+    pid = str(row["provider"]).lower()
     impl = get_connector_provider(pid)
     if impl is not None:
         try:
@@ -771,8 +1083,8 @@ def disconnect_connector(username: str, provider: str) -> bool:
 
     with get_conn() as conn:
         res = conn.execute(
-            "DELETE FROM user_connectors WHERE lower(username) = lower(%s) AND provider = %s",
-            (username, pid),
+            "DELETE FROM user_connectors WHERE id = %s::uuid",
+            (str(row["id"]),),
         )
         conn.commit()
     return (res.rowcount or 0) > 0
@@ -780,6 +1092,8 @@ def disconnect_connector(username: str, provider: str) -> bool:
 
 def get_all_connector_tools_for_user(
     username: str | None,
+    *,
+    user_circles: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
     """Aggregate live tool schemas, tool maps, and system prompt snippets across all registered providers."""
     if not username:
@@ -789,7 +1103,10 @@ def get_all_connector_tools_for_user(
     prompt_parts: list[str] = []
     for impl in _CONNECTOR_PROVIDERS.values():
         try:
-            tools, tmap, prompt = impl.get_tools(username)
+            if isinstance(impl, GoogleConnectorProvider):
+                tools, tmap, prompt = impl.get_tools(username, user_circles=user_circles)
+            else:
+                tools, tmap, prompt = impl.get_tools(username)
             if tools:
                 all_tools.extend(tools)
                 all_tool_map.update(tmap)
@@ -806,10 +1123,18 @@ def call_registered_connector_tool(
     tool_name: str,
     arguments: dict[str, Any],
     current_user: str,
+    user_circles: list[str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch a `connector_*` tool call to whichever registered ConnectorProvider owns `server_name`."""
     for impl in _CONNECTOR_PROVIDERS.values():
         if impl.server_name == server_name:
+            if isinstance(impl, GoogleConnectorProvider):
+                return impl.call_tool(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    current_user=current_user,
+                    user_circles=user_circles,
+                )
             return impl.call_tool(
                 tool_name=tool_name,
                 arguments=arguments,
@@ -822,6 +1147,7 @@ def get_all_connector_briefing_events(
     *,
     username: str | None,
     reference_date: date | None = None,
+    user_circles: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate live briefing items across all registered ConnectorProviders for `username`."""
     if not username:
@@ -829,7 +1155,14 @@ def get_all_connector_briefing_events(
     out: list[dict[str, Any]] = []
     for impl in _CONNECTOR_PROVIDERS.values():
         try:
-            items = impl.get_briefing_items(username=username, reference_date=reference_date)
+            if isinstance(impl, GoogleConnectorProvider):
+                items = impl.get_briefing_items(
+                    username=username,
+                    reference_date=reference_date,
+                    user_circles=user_circles,
+                )
+            else:
+                items = impl.get_briefing_items(username=username, reference_date=reference_date)
             if items:
                 out.extend(items)
         except Exception:

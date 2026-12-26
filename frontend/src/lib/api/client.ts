@@ -1000,10 +1000,33 @@ export const api = {
 		return apiFetch(`/api/connectors/${encodeURIComponent(provider)}`, { method: 'DELETE' });
 	},
 
+	listSharedConnectors(): Promise<
+		Array<{
+			id: string;
+			connected_by: string;
+			provider: string;
+			scope: string;
+			label: string | null;
+			status: string;
+			connected: boolean;
+			account_email: string | null;
+			account_name: string | null;
+			scopes: string[];
+			config?: Record<string, unknown>;
+			sync_cursor?: Record<string, unknown>;
+			updated_at: string | null;
+		}>
+	> {
+		return apiFetch('/api/connectors/shared');
+	},
+
 	listAdminConnectors(): Promise<
 		Array<{
+			id: string | null;
 			username: string;
 			provider: string;
+			scope: string;
+			label: string | null;
 			status: string;
 			connected: boolean;
 			account_email: string | null;
@@ -1016,6 +1039,68 @@ export const api = {
 		}>
 	> {
 		return apiFetch('/api/admin/connectors');
+	},
+
+	getAdminSharedConnectorAuthorizeUrl(
+		provider: string,
+		params: { scope: string; label?: string }
+	): Promise<{ ok: boolean; provider: string; scope: string; authorize_url: string }> {
+		const qs = new URLSearchParams({ scope: params.scope });
+		if (params.label?.trim()) qs.set('label', params.label.trim());
+		return apiFetch(`/api/admin/connectors/shared/${encodeURIComponent(provider)}/connect?${qs}`);
+	},
+
+	updateAdminConnectorConfigById(
+		connectorId: string,
+		patch: Partial<{
+			scope: string;
+			label: string;
+			sync_enabled: boolean;
+			gmail_label: string;
+			gmail_query: string;
+			default_visibility: string;
+			sync_attachments: boolean;
+			drop_promotions: boolean;
+			max_daily_ingests: number;
+			poll_interval_minutes: number;
+		}>
+	): Promise<{ ok: boolean; id: string; scope: string; label: string | null; config: Record<string, unknown> }> {
+		return apiFetch(`/api/admin/connectors/by-id/${encodeURIComponent(connectorId)}/config`, {
+			method: 'PATCH',
+			body: JSON.stringify(patch)
+		});
+	},
+
+	syncAdminConnectorNowById(connectorId: string): Promise<{
+		ok: boolean;
+		initialized?: boolean;
+		reanchored?: boolean;
+		ingested?: number;
+		skipped?: number | string;
+		message?: string;
+		error?: string;
+	}> {
+		return apiFetch(`/api/admin/connectors/by-id/${encodeURIComponent(connectorId)}/sync`, {
+			method: 'POST'
+		});
+	},
+
+	testAdminConnectorById(connectorId: string): Promise<{
+		ok: boolean;
+		account_email?: string;
+		calendar_summary?: string;
+		timezone?: string;
+		error?: string;
+	}> {
+		return apiFetch(`/api/admin/connectors/by-id/${encodeURIComponent(connectorId)}/test`, {
+			method: 'POST'
+		});
+	},
+
+	disconnectAdminConnectorById(connectorId: string): Promise<{ ok: boolean; removed: boolean }> {
+		return apiFetch(`/api/admin/connectors/by-id/${encodeURIComponent(connectorId)}`, {
+			method: 'DELETE'
+		});
 	},
 
 	testAdminConnector(

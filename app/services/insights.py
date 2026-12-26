@@ -478,7 +478,11 @@ def get_insights(
         mcp_cal = []
 
     try:
-        connector_cal = get_all_connector_briefing_events(username=current_user, reference_date=today)
+        connector_cal = get_all_connector_briefing_events(
+            username=current_user,
+            reference_date=today,
+            user_circles=user_circles,
+        )
     except Exception:
         connector_cal = []
 

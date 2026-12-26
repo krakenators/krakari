@@ -128,3 +128,236 @@ def test_list_all_connectors_admin_never_exposes_tokens():
     assert len(rows) == 1
     assert "encrypted_tokens" not in rows[0]
     assert rows[0]["config"]["gmail_label"] == "Krakari"
+
+
+def test_admin_shared_connector_routes_enforce_admin_only_403():
+    from app.routers.connectors import (
+        AdminConnectorConfigPatch,
+        api_admin_connect_shared_provider,
+        api_admin_disconnect_connector_by_id,
+        api_admin_sync_connector_now,
+        api_admin_test_connector_by_id,
+        api_admin_update_connector_config,
+    )
+
+    non_admin = UserContext(username="Sam", circles=["household"], is_admin=False, auth_mode="cloudflare")
+    fake_req = MagicMock()
+    fake_req.headers = {}
+    fake_req.url.scheme = "https"
+    fake_req.url.netloc = "dev.krakari.com"
+
+    with pytest.raises(HTTPException) as exc1:
+        api_admin_connect_shared_provider("google", fake_req, scope="parents", user=non_admin)
+    assert exc1.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc2:
+        api_admin_update_connector_config("00000000-0000-0000-0000-000000000001", AdminConnectorConfigPatch(scope="parents"), user=non_admin)
+    assert exc2.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc3:
+        api_admin_sync_connector_now("00000000-0000-0000-0000-000000000001", user=non_admin)
+    assert exc3.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc4:
+        api_admin_test_connector_by_id("00000000-0000-0000-0000-000000000001", user=non_admin)
+    assert exc4.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc5:
+        api_admin_disconnect_connector_by_id("00000000-0000-0000-0000-000000000001", user=non_admin)
+    assert exc5.value.status_code == 403
+
+
+def test_shared_google_oauth_state_and_multi_account_briefing_and_tools(monkeypatch):
+    from contextlib import contextmanager
+    from urllib.parse import parse_qs, urlparse
+    from app.config import get_settings
+    from app.services.app_settings import clear_settings_cache
+    from app.services.google_connector import (
+        CONNECTOR_SERVER_NAME,
+        call_connector_tool,
+        get_connector_tools_for_user,
+        get_google_calendar_today,
+    )
+
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://dev.krakari.com")
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "cid-shared")
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "csec-shared")
+    monkeypatch.setenv("NOTIFICATION_ACTION_SECRET", "unit-test-shared-hmac")
+    monkeypatch.setenv("APP_ENCRYPTION_KEY", "unit-test-shared-vault")
+    get_settings.cache_clear()
+    clear_settings_cache()
+
+    try:
+        auth_url = connectors.build_authorize_url(
+            username="Brett",
+            provider="google",
+            scope="parents",
+            label="Family Shared Email",
+            return_to="/admin",
+        )
+        qs = parse_qs(urlparse(auth_url).query)
+        assert qs["prompt"] == ["select_account consent"]
+        state = qs["state"][0]
+
+        # Non-admin must be blocked from completing a shared-scope OAuth callback
+        with pytest.raises(ValueError, match="Admin privileges required"):
+            connectors.complete_oauth_callback(
+                username="Brett", provider="google", code="abc", state=state, is_admin=False
+            )
+
+        # Admin completes shared callback cleanly and redirects back to /admin
+        tok_resp = MagicMock(status_code=200)
+        tok_resp.json.return_value = {
+            "access_token": "ya29.shared-tok",
+            "refresh_token": "1//shared-ref",
+            "expires_in": 3600,
+            "scope": "openid email",
+        }
+        info_resp = MagicMock(status_code=200)
+        info_resp.json.return_value = {"email": "family@example.com", "name": "Family"}
+
+        @contextmanager
+        def fake_conn():
+            yield MagicMock()
+
+        with (
+            patch("app.services.connectors.httpx.post", return_value=tok_resp),
+            patch("app.services.connectors.httpx.get", return_value=info_resp),
+            patch("app.services.connectors.get_conn", fake_conn),
+        ):
+            cb = connectors.complete_oauth_callback(
+                username="Brett", provider="google", code="abc", state=state, is_admin=True
+            )
+            assert cb["scope"] == "parents"
+            assert cb["label"] == "Family Shared Email"
+            assert cb["return_to"] == "/admin"
+            assert cb["account_email"] == "family@example.com"
+
+        # Multi-account briefing + tool fan-out across personal & shared accounts
+        personal_pair = ("tok-personal", {"id": "1", "scope": "personal", "account_email": "wife@example.com"})
+        shared_pair = (
+            "tok-shared",
+            {"id": "2", "scope": "parents", "label": "Family Shared", "account_email": "family@example.com"},
+        )
+        with (
+            patch("app.services.google_connector.get_valid_access_token", return_value=personal_pair),
+            patch("app.services.google_connector.get_shared_connector_tokens", return_value=[shared_pair]),
+        ):
+            tools, _, prompt = get_connector_tools_for_user("Wife", user_circles=["household", "parents"])
+            assert len(tools) == 5
+            assert "wife@example.com" in prompt
+            assert "family@example.com" in prompt
+            assert "Shared [parents]" in prompt
+
+            def _fake_cal_get(url, headers=None, **kwargs):
+                resp = MagicMock(status_code=200)
+                if headers["Authorization"] == "Bearer tok-personal":
+                    resp.json.return_value = {
+                        "items": [{"id": "p1", "summary": "Personal Dentist", "start": {"dateTime": "2026-12-26T09:00:00Z"}}]
+                    }
+                else:
+                    resp.json.return_value = {
+                        "items": [{"id": "s1", "summary": "Family Dinner", "start": {"dateTime": "2026-12-26T18:00:00Z"}}]
+                    }
+                return resp
+
+            with patch("app.services.google_connector.httpx.get", side_effect=_fake_cal_get):
+                ev_today = get_google_calendar_today("Wife", user_circles=["household", "parents"])
+                titles = [e["title"] for e in ev_today]
+                assert titles == ["Personal Dentist", "Family Dinner"]
+                assert ev_today[1]["source"] == "Family Shared (family@example.com)"
+
+                # Targeting account="shared" returns only the shared account's events
+                tool_res = call_connector_tool(
+                    server_name=CONNECTOR_SERVER_NAME,
+                    tool_name="list_calendar_events",
+                    arguments={"account": "shared"},
+                    current_user="Wife",
+                    user_circles=["household", "parents"],
+                )
+                assert tool_res["ok"] is True
+                assert [e["summary"] for e in tool_res["events"]] == ["Family Dinner"]
+                assert tool_res["events"][0]["account_email"] == "family@example.com"
+    finally:
+        get_settings.cache_clear()
+        clear_settings_cache()
+
+
+def test_google_calendar_and_gmail_deep_links_extract_direct_and_fallback_urls():
+    from app.services.google_connector import (
+        CONNECTOR_SERVER_NAME,
+        build_gmail_message_url,
+        call_connector_tool,
+        get_google_calendar_today,
+    )
+
+    assert (
+        build_gmail_message_url("18f9abc", "family@example.com")
+        == "https://mail.google.com/mail/?authuser=family%40example.com#all/18f9abc"
+    )
+
+    cal_resp = MagicMock(status_code=200)
+    cal_resp.json.return_value = {
+        "items": [
+            {
+                "id": "flt1",
+                "summary": "Flight to Denver (UA 412)",
+                "start": {"dateTime": "2026-12-27T14:00:00Z"},
+                "htmlLink": "https://www.google.com/calendar/event?eid=flt1",
+                "source": {
+                    "title": "Gmail",
+                    "url": "https://mail.google.com/mail?extsrc=cal&plid=ACUX6D123",
+                },
+            },
+            {
+                "id": "dent1",
+                "summary": "Maya Dental Checkup",
+                "start": {"dateTime": "2026-12-27T17:00:00Z"},
+                "htmlLink": "https://www.google.com/calendar/event?eid=dent1",
+            },
+        ]
+    }
+    shared_pair = (
+        "tok-shared",
+        {"id": "2", "scope": "parents", "label": "Family", "account_email": "family@example.com"},
+    )
+    with (
+        patch("app.services.google_connector.get_valid_access_token", return_value=None),
+        patch("app.services.google_connector.get_shared_connector_tokens", return_value=[shared_pair]),
+        patch("app.services.google_connector.httpx.get", return_value=cal_resp),
+    ):
+        evs = get_google_calendar_today("Brett", user_circles=["household", "parents"])
+        assert len(evs) == 2
+        # Flight event from Gmail gets direct email link with authuser
+        assert evs[0]["has_direct_email"] is True
+        assert evs[0]["email_url"] == "https://mail.google.com/mail?extsrc=cal&plid=ACUX6D123&authuser=family%40example.com"
+        assert evs[0]["html_link"] == "https://www.google.com/calendar/event?eid=flt1"
+        # Regular calendar event gets authuser-scoped Gmail search fallback
+        assert evs[1]["has_direct_email"] is False
+        assert evs[1]["email_url"].startswith("https://mail.google.com/mail/?authuser=family%40example.com#search/")
+
+    # read_gmail_message returns thread-based gmail_url
+    gmail_resp = MagicMock(status_code=200)
+    gmail_resp.json.return_value = {
+        "id": "msg123",
+        "threadId": "thr456",
+        "payload": {
+            "mimeType": "text/plain",
+            "headers": [{"name": "Subject", "value": "United Flight Confirmation"}],
+            "body": {"data": "Q29uZmlybWF0aW9uIEFCQzEyMw=="},
+        },
+    }
+    with (
+        patch("app.services.google_connector.get_valid_access_token", return_value=None),
+        patch("app.services.google_connector.get_shared_connector_tokens", return_value=[shared_pair]),
+        patch("app.services.google_connector.httpx.get", return_value=gmail_resp),
+    ):
+        read_res = call_connector_tool(
+            server_name=CONNECTOR_SERVER_NAME,
+            tool_name="read_gmail_message",
+            arguments={"message_id": "msg123"},
+            current_user="Brett",
+            user_circles=["household", "parents"],
+        )
+        assert read_res["ok"] is True
+        assert read_res["gmail_url"] == "https://mail.google.com/mail/?authuser=family%40example.com#all/thr456"
