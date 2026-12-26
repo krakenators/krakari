@@ -33,7 +33,9 @@ from app.services.connectors import (
     _load_connector_row,
     _merge_config,
     get_valid_access_token,
+    get_valid_access_token_by_id,
     update_connector_sync_cursor,
+    update_connector_sync_cursor_by_id,
 )
 from app.services.ingest import ingest_note
 
@@ -184,16 +186,47 @@ def _fetch_label_id(headers: dict[str, str], label_name: str) -> str | None:
     return None
 
 
-def sync_gmail_for_user(username: str, *, force: bool = False) -> dict[str, Any]:
-    """Run one incremental read-only Gmail sync cycle for `username`.
+def _save_cursor(row: dict[str, Any], username: str, cursor: dict[str, Any]) -> None:
+    if row.get("id"):
+        update_connector_sync_cursor_by_id(str(row["id"]), cursor)
+    else:
+        update_connector_sync_cursor(username, "google", cursor)
 
-    First run initializes the `history_id` cursor without backfilling old emails.
-    """
+
+def sync_gmail_for_user(username: str, *, force: bool = False) -> dict[str, Any]:
+    """Run one incremental read-only Gmail sync cycle for `username`'s personal Google connector."""
     token_pair = get_valid_access_token(username, "google")
     if not token_pair:
         return {"ok": False, "error": "Google account is not connected or needs reconnection."}
     access_token, row = token_pair
-    cfg = _merge_config("google", row.get("config"))
+    return _sync_gmail_for_token_pair(access_token, row, fallback_username=username, force=force)
+
+
+def sync_gmail_for_connector(connector_id: str, *, force: bool = False) -> dict[str, Any]:
+    """Run one incremental read-only Gmail sync cycle for any personal or shared Google connector by UUID."""
+    token_pair = get_valid_access_token_by_id(connector_id)
+    if not token_pair:
+        return {"ok": False, "error": "Google account is not connected or needs reconnection."}
+    access_token, row = token_pair
+    return _sync_gmail_for_token_pair(
+        access_token,
+        row,
+        fallback_username=str(row.get("username") or "Household"),
+        force=force,
+    )
+
+
+def _sync_gmail_for_token_pair(
+    access_token: str,
+    row: dict[str, Any],
+    *,
+    fallback_username: str,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Run one incremental read-only Gmail sync cycle for a resolved connector row."""
+    username = str(row.get("username") or fallback_username)
+    row_scope = str(row.get("scope") or "personal").strip().lower()
+    cfg = _merge_config("google", row.get("config"), scope=row_scope)
     cursor = dict(row.get("sync_cursor") or {})
 
     if not force and not cfg.get("sync_enabled"):
@@ -209,7 +242,7 @@ def sync_gmail_for_user(username: str, *, force: bool = False) -> dict[str, Any]
     if daily_count >= max_daily:
         cursor["last_error"] = f"Daily ingest cap reached ({daily_count}/{max_daily}). Resumes tomorrow."
         cursor["last_checked_at"] = now_iso
-        update_connector_sync_cursor(username, "google", cursor)
+        _save_cursor(row, username, cursor)
         return {"ok": True, "skipped": "daily_cap_reached", "daily_count": daily_count, "max_daily": max_daily}
 
     # Fetch profile to get current historyId
@@ -223,7 +256,7 @@ def sync_gmail_for_user(username: str, *, force: bool = False) -> dict[str, Any]
         err = f"Gmail profile error (HTTP {prof_resp.status_code})"
         cursor["last_error"] = err
         cursor["last_checked_at"] = now_iso
-        update_connector_sync_cursor(username, "google", cursor)
+        _save_cursor(row, username, cursor)
         return {"ok": False, "error": err}
 
     latest_history_id = str(prof_resp.json().get("historyId") or "")
@@ -244,7 +277,7 @@ def sync_gmail_for_user(username: str, *, force: bool = False) -> dict[str, Any]
                 "initialized": True,
             }
         )
-        update_connector_sync_cursor(username, "google", cursor)
+        _save_cursor(row, username, cursor)
         return {
             "ok": True,
             "initialized": True,
@@ -281,13 +314,13 @@ def sync_gmail_for_user(username: str, *, force: bool = False) -> dict[str, Any]
         cursor["history_id"] = latest_history_id
         cursor["last_checked_at"] = now_iso
         cursor["last_error"] = "Gmail history cursor expired; re-anchored at latest state."
-        update_connector_sync_cursor(username, "google", cursor)
+        _save_cursor(row, username, cursor)
         return {"ok": True, "reanchored": True, "history_id": latest_history_id, "ingested": 0, "skipped": 0}
     if hist_resp.status_code >= 400:
         err = f"Gmail history error (HTTP {hist_resp.status_code})"
         cursor["last_error"] = err
         cursor["last_checked_at"] = now_iso
-        update_connector_sync_cursor(username, "google", cursor)
+        _save_cursor(row, username, cursor)
         return {"ok": False, "error": err}
 
     hist_data = hist_resp.json()
@@ -319,7 +352,8 @@ def sync_gmail_for_user(username: str, *, force: bool = False) -> dict[str, Any]
     ingested = 0
     skipped = 0
     skip_reasons: dict[str, int] = {}
-    visibility = str(cfg.get("default_visibility") or "private")
+    default_vis = "private" if row_scope == "personal" else row_scope
+    visibility = str(cfg.get("default_visibility") or default_vis)
     drop_promos = bool(cfg.get("drop_promotions", True))
 
     for mid in candidate_ids[:MAX_MESSAGES_PER_SYNC]:
@@ -398,7 +432,7 @@ def sync_gmail_for_user(username: str, *, force: bool = False) -> dict[str, Any]
             "daily_ingest_count": daily_count,
         }
     )
-    update_connector_sync_cursor(username, "google", cursor)
+    _save_cursor(row, username, cursor)
     return {
         "ok": True,
         "history_id": new_hist,
@@ -411,21 +445,22 @@ def sync_gmail_for_user(username: str, *, force: bool = False) -> dict[str, Any]
 
 
 def process_due_connector_syncs(now_utc: datetime | None = None) -> dict[str, int]:
-    """Periodic worker hook: run incremental syncs for enabled `user_connectors`."""
+    """Periodic worker hook: run incremental syncs for enabled personal & shared `user_connectors`."""
     now = now_utc or datetime.now(timezone.utc)
     synced = 0
     errors = 0
     with get_conn() as conn:
         rows = conn.execute(
             """
-            SELECT username, provider, config, sync_cursor
+            SELECT id, username, provider, scope, config, sync_cursor
             FROM user_connectors
             WHERE status = 'connected' AND provider = 'google'
             """
         ).fetchall()
 
     for r in rows:
-        cfg = _merge_config(str(r["provider"]), r.get("config"))
+        row_scope = str(r.get("scope") or "personal").lower()
+        cfg = _merge_config(str(r["provider"]), r.get("config"), scope=row_scope)
         if not cfg.get("sync_enabled"):
             continue
         interval_min = max(5, int(cfg.get("poll_interval_minutes") or 15))
@@ -439,7 +474,11 @@ def process_due_connector_syncs(now_utc: datetime | None = None) -> dict[str, in
             except ValueError:
                 pass
         try:
-            res = sync_gmail_for_user(str(r["username"]), force=False)
+            res = (
+                sync_gmail_for_connector(str(r["id"]), force=False)
+                if r.get("id")
+                else sync_gmail_for_user(str(r["username"]), force=False)
+            )
             if res.get("ok"):
                 synced += 1
             else:

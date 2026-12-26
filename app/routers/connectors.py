@@ -15,12 +15,16 @@ from app.services.connectors import (
     build_authorize_url,
     complete_oauth_callback,
     disconnect_connector,
+    disconnect_connector_by_id,
     list_all_connectors_admin,
+    list_shared_connectors_for_user,
     list_user_connectors,
     test_connector,
+    test_connector_by_id,
     update_connector_config,
+    update_connector_config_by_id,
 )
-from app.services.gmail_sync import sync_gmail_for_user
+from app.services.gmail_sync import sync_gmail_for_connector, sync_gmail_for_user
 
 router = APIRouter(prefix="/api/connectors", tags=["connectors"])
 admin_router = APIRouter(prefix="/api/admin/connectors", tags=["admin-connectors"])
@@ -37,6 +41,11 @@ class ConnectorConfigPatch(BaseModel):
     poll_interval_minutes: int | None = None
 
 
+class AdminConnectorConfigPatch(ConnectorConfigPatch):
+    scope: str | None = None
+    label: str | None = None
+
+
 def _request_origin(request: Request) -> str:
     proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
     host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
@@ -49,6 +58,13 @@ def api_list_connectors(
     user: UserContext = Depends(get_user_context),
 ) -> list[dict[str, Any]]:
     return list_user_connectors(user.username, request_base_url=_request_origin(request))
+
+
+@router.get("/shared")
+def api_list_shared_connectors(
+    user: UserContext = Depends(get_user_context),
+) -> list[dict[str, Any]]:
+    return list_shared_connectors_for_user(user.username, user_circles=user.circles)
 
 
 @router.get("/{provider}/connect")
@@ -91,13 +107,20 @@ def api_connector_callback(
             status_code=302,
         )
     try:
-        complete_oauth_callback(username=user.username, provider=pid, code=code, state=state)
+        res = complete_oauth_callback(
+            username=user.username,
+            provider=pid,
+            code=code,
+            state=state,
+            is_admin=user.is_admin,
+        )
     except ValueError as exc:
         return RedirectResponse(
             url=f"/settings?connector={quote(pid)}&status=error&detail={quote(str(exc)[:160])}",
             status_code=302,
         )
-    return RedirectResponse(url=f"/settings?connector={quote(pid)}&status=connected", status_code=302)
+    dest = "/admin" if res.get("return_to") == "/admin" else "/settings"
+    return RedirectResponse(url=f"{dest}?connector={quote(pid)}&status=connected", status_code=302)
 
 
 @router.post("/{provider}/test")
@@ -156,6 +179,82 @@ def api_admin_list_connectors(
     if not user.is_admin:
         raise HTTPException(status_code=403, detail="Admin circle required to view household connections.")
     return list_all_connectors_admin()
+
+
+@admin_router.get("/shared/{provider}/connect")
+def api_admin_connect_shared_provider(
+    provider: str,
+    request: Request,
+    scope: str = Query(default="household"),
+    label: str | None = Query(default=None, max_length=80),
+    redirect: bool = Query(default=False),
+    user: UserContext = Depends(get_user_context),
+) -> Any:
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin circle required to connect shared household accounts.")
+    try:
+        authorize_url = build_authorize_url(
+            username=user.username,
+            provider=provider,
+            request_base_url=_request_origin(request),
+            scope=scope,
+            label=label,
+            return_to="/admin",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if redirect:
+        return RedirectResponse(url=authorize_url, status_code=302)
+    return {"ok": True, "provider": provider.lower(), "scope": scope, "authorize_url": authorize_url}
+
+
+@admin_router.patch("/by-id/{connector_id}/config")
+def api_admin_update_connector_config(
+    connector_id: str,
+    payload: AdminConnectorConfigPatch,
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin circle required to update shared connector settings.")
+    try:
+        updated = update_connector_config_by_id(connector_id, payload.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, **updated}
+
+
+@admin_router.post("/by-id/{connector_id}/sync")
+def api_admin_sync_connector_now(
+    connector_id: str,
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin circle required to trigger shared connector sync.")
+    return sync_gmail_for_connector(connector_id, force=True)
+
+
+@admin_router.post("/by-id/{connector_id}/test")
+def api_admin_test_connector_by_id(
+    connector_id: str,
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin circle required to test household connections.")
+    try:
+        return test_connector_by_id(connector_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@admin_router.delete("/by-id/{connector_id}")
+def api_admin_disconnect_connector_by_id(
+    connector_id: str,
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin circle required to disconnect household connections.")
+    removed = disconnect_connector_by_id(connector_id)
+    return {"ok": True, "removed": removed}
 
 
 @admin_router.post("/{target_username}/{provider}/test")

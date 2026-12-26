@@ -10,7 +10,8 @@
 		Save,
 		ShieldCheck,
 		SlidersHorizontal,
-		Unplug
+		Unplug,
+		Users
 	} from 'lucide-svelte';
 	import { api } from '$lib/api/client';
 	import { appState } from '$lib/stores/user.svelte';
@@ -51,7 +52,19 @@
 		updated_at: string | null;
 	}
 
+	interface SharedConnectorSummary {
+		id: string;
+		provider: string;
+		scope: string;
+		label: string | null;
+		status: string;
+		connected: boolean;
+		account_email: string | null;
+		config?: ConnectorConfig;
+	}
+
 	let connectors = $state<ConnectorItem[]>([]);
+	let sharedConnectors = $state<SharedConnectorSummary[]>([]);
 	let loading = $state(true);
 	let busyProvider = $state<string | null>(null);
 	let expandedPolicy = $state<string | null>(null);
@@ -69,8 +82,12 @@
 	async function loadConnectors() {
 		loading = true;
 		try {
-			const data = await api.listConnectors();
+			const [data, shared] = await Promise.all([
+				api.listConnectors(),
+				api.listSharedConnectors().catch(() => [])
+			]);
 			connectors = data;
+			sharedConnectors = shared;
 			const nextDrafts: Record<string, ConnectorConfig> = {};
 			for (const c of data) {
 				nextDrafts[c.provider] = {
@@ -433,5 +450,44 @@
 				</div>
 			{/each}
 		</div>
+
+		{#if sharedConnectors.length > 0}
+			<div class="mt-4 space-y-2 border-t border-stone-200/80 pt-3.5 dark:border-stone-800">
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<div class="flex items-center gap-1.5 text-xs font-semibold text-stone-700 dark:text-stone-200">
+						<Users class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+						<span>Shared Household Accounts (Active for You)</span>
+					</div>
+					{#if appState.isAdmin}
+						<a
+							href="/admin"
+							class="text-[11px] font-medium text-amber-700 hover:underline dark:text-amber-400"
+						>
+							Manage in Admin →
+						</a>
+					{/if}
+				</div>
+				<div class="space-y-1.5">
+					{#each sharedConnectors as sc (sc.id)}
+						<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200/70 bg-stone-50/70 px-3 py-2 text-xs dark:border-stone-800 dark:bg-stone-900/40">
+							<div class="flex min-w-0 flex-wrap items-center gap-1.5">
+								<span class="font-medium text-stone-900 dark:text-stone-100">
+									{sc.label || sc.account_email || sc.provider}
+								</span>
+								{#if sc.label && sc.account_email}
+									<span class="text-[11px] text-stone-500 dark:text-stone-400">· {sc.account_email}</span>
+								{/if}
+								<span class="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold capitalize text-amber-900 dark:bg-amber-500/20 dark:text-amber-300">
+									{sc.scope}
+								</span>
+							</div>
+							<span class="text-[11px] text-stone-500 dark:text-stone-400">
+								{sc.connected ? (sc.config?.sync_enabled ? 'Calendar & Auto-Sync Active' : 'Calendar & Chat Active') : sc.status}
+							</span>
+						</div>
+					{/each}
+				</div>
+			</div>
+		{/if}
 	{/if}
 </section>
