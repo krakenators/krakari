@@ -13,8 +13,14 @@ function ensureDomPurifyHooks(): void {
 	domPurifyHookRegistered = true;
 	DOMPurify.addHook('afterSanitizeAttributes', (node) => {
 		if (node.tagName === 'A' && node.hasAttribute('href')) {
-			node.setAttribute('target', '_blank');
-			node.setAttribute('rel', 'noopener noreferrer');
+			const href = (node.getAttribute('href') || '').trim();
+			if (href.startsWith('/') && !href.startsWith('//')) {
+				node.removeAttribute('target');
+				node.removeAttribute('rel');
+			} else {
+				node.setAttribute('target', '_blank');
+				node.setAttribute('rel', 'noopener noreferrer');
+			}
 		}
 	});
 }
@@ -63,7 +69,7 @@ export function renderMarkdown(raw: string): string {
 	return DOMPurify.sanitize(html, {
 		FORBID_TAGS: ['img', 'form', 'input', 'button', 'iframe', 'object', 'embed', 'style'],
 		FORBID_ATTR: ['style'],
-		ALLOWED_URI_REGEXP: /^(?:https?:|mailto:)/i
+		ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|\/(?!\/))/i
 	});
 }
 

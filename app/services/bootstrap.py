@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 # Specialized workspace modules that self-register tools and/or `CaptureDomainSpec` handlers on import.
 BUILTIN_DOMAIN_MODULES: tuple[str, ...] = (
     "app.services.kitchen_deals",
+    "app.services.kitchen_recipes",
 )
 
 
