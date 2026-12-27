@@ -8,6 +8,7 @@ Stores grocery store circulars and weekly deals in the dedicated `kitchen_deals`
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -21,7 +22,14 @@ from app.config import get_settings
 from app.db import get_conn
 from app.llm_router import get_llm_router
 from app.pdf_extractors import get_pdf_extractor
-from app.registries import ToolSpec, tool_registry
+from app.registries import (
+    CaptureContext,
+    CaptureDomainSpec,
+    CaptureOutcome,
+    ToolSpec,
+    capture_domain_registry,
+    tool_registry,
+)
 from app.services.household import normalize_circle, shared_circles_for_sql
 from app.services.kitchen_lists import list_all_lists, list_items_for_list
 from app.services.kitchen_pantry import list_pantry_items
@@ -981,3 +989,217 @@ tool_registry.register(
         handler=_tool_plan_meals_from_deals,
     )
 )
+
+
+# ---------------------------------------------------------------------------
+# Self-contained Capture Domain Plugin (`kitchen_deals`)
+# ---------------------------------------------------------------------------
+
+_CIRCULAR_HINT_RE = re.compile(
+    r"\b(circular|weekly\s+ad|coupon\s+book|savings\s+book|store\s+deals?|grocery\s+deals?|sale\s+flyer|promo\s+flyer)\b",
+    re.IGNORECASE,
+)
+
+
+def _record_headless_deals_receipt(
+    *,
+    title: str,
+    summary: str,
+    owner_user: str,
+    visibility: str,
+    external_source: str | None,
+    external_id: str | None,
+    external_url: str | None,
+    metadata: dict[str, Any],
+) -> str | None:
+    """Persist a lightweight processed `domain='kitchen_deals'` tracking row for idempotency."""
+    if not external_id:
+        return None
+    try:
+        content_hash = hashlib.sha256(f"{external_source or 'pipe'}:{external_id}".encode("utf-8")).hexdigest()
+        with get_conn() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO documents (
+                    source_type, title, summary, raw_text, content_hash,
+                    ingested_by, category, visibility, domain, owner_user,
+                    external_source, external_id, external_url, metadata,
+                    status, progress_stage
+                )
+                VALUES (
+                    'note', %s, %s, %s, %s,
+                    %s, 'kitchen_deals', %s, 'kitchen_deals', %s,
+                    %s, %s, %s, %s::jsonb,
+                    'processed', 'done'
+                )
+                ON CONFLICT DO NOTHING
+                RETURNING id
+                """,
+                (
+                    title[:180],
+                    summary[:300],
+                    summary[:500],
+                    content_hash,
+                    owner_user,
+                    visibility,
+                    owner_user,
+                    external_source,
+                    external_id,
+                    external_url,
+                    json.dumps(metadata),
+                ),
+            ).fetchone()
+            conn.commit()
+            return str(row["id"]) if row else None
+    except Exception:
+        logger.debug("Could not persist kitchen_deals receipt row for %s", external_id, exc_info=True)
+        return None
+
+
+def _handle_kitchen_deals_capture(ctx: CaptureContext) -> CaptureOutcome:
+    """Capture domain handler for `kitchen_deals`: extract auto-expiring store deals & match alerts."""
+    if ctx.progress_cb:
+        ctx.progress_cb("extracting", {"message": "Detected store circular — extracting deals…", "percent": 50})
+
+    upload_tuples: list[tuple[str, bytes, str]] = []
+    for att in ctx.attachments[:6]:
+        fp = Path(att["file_path"])
+        if fp.is_file():
+            upload_tuples.append(
+                (
+                    str(att.get("filename") or fp.name),
+                    fp.read_bytes(),
+                    str(att.get("content_type") or "application/octet-stream"),
+                )
+            )
+
+    def _deals_progress(stage: str, detail: dict[str, Any]) -> None:
+        if not ctx.progress_cb:
+            return
+        pct = detail.get("percent")
+        if pct is None and stage == "ocr":
+            done = int(detail.get("done") or 0)
+            total = max(1, int(detail.get("total") or 1))
+            pct = 45 + int(40 * (done / total))
+        elif pct is None:
+            pct = 40
+        msg = detail.get("message") or "Processing store circular…"
+        ctx.progress_cb(stage, {**detail, "message": f"Store circular: {msg}", "percent": min(95, int(pct))})
+
+    circular_res = ingest_circular_deals(
+        files=upload_tuples or None,
+        raw_text="\n\n".join(p for p in (ctx.caption, ctx.text) if p) or None,
+        visibility=ctx.visibility,
+        current_user=ctx.owner_user,
+        user_circles=ctx.user_circles,
+        notify_matches=ctx.notify_deal_matches,
+        progress_cb=_deals_progress if ctx.progress_cb else None,
+    )
+
+    store_name = str(circular_res.get("store") or "Store")
+    deal_count = int(circular_res.get("imported_count") or 0)
+    valid_until = str(circular_res.get("valid_until") or "")
+    all_expired = bool(circular_res.get("all_expired"))
+    matches = list(circular_res.get("matches") or [])
+    deals_preview = list(circular_res.get("deals") or [])
+
+    expiry_note = (
+        f"Note: printed dates ended **{valid_until}** — enable **Show expired** in Kitchen Deals to view them"
+        if all_expired
+        else f"auto-expires after **{valid_until}**, kept strictly out of main household records"
+    )
+    is_llm = getattr(ctx.classification, "method", None) == "llm"
+    prefix = "Detected **Store Circular / Weekly Deals** — e" if is_llm else "E"
+    lines = [
+        f"{prefix}xtracted **{deal_count} deal{'s' if deal_count != 1 else ''}** from **{store_name}** ({expiry_note})."
+    ]
+    if matches:
+        lines.append("\n**Matches your shopping lists & low pantry items:**")
+        for m in matches[:6]:
+            price = f" ({m['sale_price']})" if m.get("sale_price") else ""
+            reason = ", ".join(m.get("matched_reasons") or [])
+            lines.append(f"- **{m['item_name']}**{price} — {reason}")
+    if deals_preview:
+        lines.append("\n**Highlights:**")
+        for d in deals_preview[:6]:
+            price = f" — {d['sale_price']}" if d.get("sale_price") else ""
+            lines.append(f"- {d['item_name']}{price}")
+    spec = capture_domain_registry.get("kitchen_deals")
+    if spec and spec.chat_cta_markdown:
+        lines.append(f"\n{spec.chat_cta_markdown}")
+
+    final_title = f"{store_name} Circular ({deal_count} deals)"
+    summary = f"Extracted {deal_count} deals from {store_name}" + (f" (valid until {valid_until})" if valid_until else "")
+    receipt_id = _record_headless_deals_receipt(
+        title=final_title,
+        summary=summary,
+        owner_user=ctx.owner_user,
+        visibility=ctx.visibility,
+        external_source=ctx.external_source,
+        external_id=ctx.external_id,
+        external_url=ctx.external_url,
+        metadata={
+            "store": store_name,
+            "imported_count": deal_count,
+            "valid_until": valid_until,
+            "match_count": len(matches),
+            "classification_method": getattr(ctx.classification, "method", "unknown"),
+        },
+    )
+    return CaptureOutcome(
+        domain="kitchen_deals",
+        visibility=ctx.visibility,
+        document_id=receipt_id,
+        title=final_title,
+        summary=summary,
+        category="kitchen_deals",
+        attachments_queued=len(upload_tuples),
+        chat_markdown="\n".join(lines),
+        chat_tool_calls=["smart_capture", "ingest_circular_deals"],
+        chat_metadata={
+            "domain": "kitchen_deals",
+            "smart_capture_status": "done",
+            "store": store_name,
+            "imported_count": deal_count,
+            "match_count": len(matches),
+            "all_expired": all_expired,
+        },
+        thread_title=f"{store_name} Weekly Deals",
+        extra={
+            "deals_imported": deal_count,
+            "store": store_name,
+            "match_count": len(matches),
+            "all_expired": all_expired,
+        },
+    )
+
+
+KITCHEN_DEALS_CAPTURE_SPEC = CaptureDomainSpec(
+    domain="kitchen_deals",
+    label="Store Circular / Weekly Deals",
+    description=(
+        "Grocery store weekly circulars, Costco/Sam's coupon books, supermarket sale flyers, "
+        "multi-item promotional price sheets, or store discount ads."
+    ),
+    policy_domain="kitchen",
+    explicit_categories=("deals", "circular", "kitchen_deals"),
+    keyword_pattern=_CIRCULAR_HINT_RE,
+    keyword_reason="Matched store circular / weekly deals keyword",
+    classifier_rules=(
+        "Store circulars/flyers/coupon books with many discounted grocery products and prices -> `kitchen_deals`.",
+        "A single grocery checkout receipt showing what the family ALREADY purchased -> `household` (NOT `kitchen_deals`).",
+    ),
+    handler=_handle_kitchen_deals_capture,
+    chat_cta_markdown="[Open Deals & Meal Plan →](/kitchen?tab=deals)",
+)
+
+
+def register_capture_domain() -> None:
+    """Register the `kitchen_deals` capture domain spec and handler in `capture_domain_registry`."""
+    if capture_domain_registry.get(KITCHEN_DEALS_CAPTURE_SPEC.domain) is None:
+        capture_domain_registry.register(KITCHEN_DEALS_CAPTURE_SPEC)
+    else:
+        capture_domain_registry.register_handler(KITCHEN_DEALS_CAPTURE_SPEC.domain, _handle_kitchen_deals_capture)
+
+
+register_capture_domain()

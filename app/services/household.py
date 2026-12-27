@@ -16,6 +16,7 @@ from typing import Any
 
 from app.config import get_settings
 from app.db import get_conn, is_pool_initialized
+from app.registries import capture_domain_registry
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,43 @@ def normalize_domain(raw: str | None, default: str = "household") -> str:
     if cleaned and CIRCLE_SLUG_RE.fullmatch(cleaned):
         return cleaned
     return default
+
+
+def resolve_domain_visibility(
+    domain: str | None,
+    requested_visibility: str | None = None,
+) -> str:
+    """Enforce configured Domain Access Policies on incoming records.
+
+    - Private records always remain `'private'` (never broadened).
+    - If `requested_visibility` is allowed by the target domain's `allowed_circles`, keep it.
+    - Otherwise clamp to the domain's configured `default_visibility` (e.g. clamping a
+      `finance` email arriving in a `household`-scoped shared inbox down to `'parents'`).
+    """
+    norm_dom = normalize_domain(domain, "household")
+    policy_dom = capture_domain_registry.policy_domain_for(norm_dom)
+    req_vis = normalize_circle(requested_visibility, "household")
+    if req_vis == "private":
+        return "private"
+
+    policies = DEFAULT_DOMAIN_POLICIES
+    try:
+        cfg = get_household_config()
+        if isinstance(cfg.get("domain_policies"), dict):
+            policies = cfg["domain_policies"]
+    except Exception:
+        pass
+
+    policy = policies.get(policy_dom) or DEFAULT_DOMAIN_POLICIES.get(policy_dom)
+    if not isinstance(policy, dict):
+        return req_vis
+
+    allowed_raw = policy.get("allowed_circles")
+    allowed = [normalize_circle(c, "") for c in (allowed_raw or []) if normalize_circle(c, "")]
+    default_vis = normalize_circle(str(policy.get("default_visibility") or ""), req_vis)
+    if allowed and req_vis not in allowed:
+        return default_vis or allowed[0]
+    return req_vis
 
 
 def shared_circles_for_sql(circles: list[str] | None) -> list[str]:

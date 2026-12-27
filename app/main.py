@@ -30,6 +30,7 @@ from app.routers import (
     tasks as tasks_router,
 )
 from app.services.auth_sessions import SESSION_COOKIE_NAME
+from app.services.bootstrap import bootstrap_domain_plugins
 
 
 def _configure_app_logging() -> None:
@@ -45,6 +46,7 @@ def _configure_app_logging() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     _configure_app_logging()
+    bootstrap_domain_plugins()
     init_pool()
     try:
         yield

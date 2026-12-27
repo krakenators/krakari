@@ -1,9 +1,11 @@
-"""Non-blocking async Smart Capture queue & worker job (`job_type = "smart_capture"`).
+"""Non-blocking async S3 Smart Capture queue & worker wrapper (`job_type = "smart_capture"`).
 
-Enqueues multi-file chat uploads (store circulars, cookbook photos, receipts, PDFs)
-into Garage S3 / BlobStore + Postgres `ingest_jobs` in < 300ms so the UI never blocks.
-`krakari-worker` classifies and extracts in the background, updating both the
-top-bar Activity Pill progress and the chat thread's assistant message in place.
+Stages uploaded files (from either interactive OmniComposer chat OR headless pipes like
+`Vault -> Inbox` Save) into Garage S3 / BlobStore + Postgres `ingest_jobs` in < 300ms
+so HTTP endpoints never block on multi-page OCR or deal extraction.
+
+All classification, Domain Access Policy clamping, and domain-handler dispatch are
+delegated to the single core router in `app.services.capture_router.dispatch_capture`.
 """
 
 from __future__ import annotations
@@ -20,12 +22,53 @@ from uuid import UUID, uuid4
 from app.config import get_settings
 from app.db import get_conn
 from app.schemas import IngestResponse
+from app.services.capture_router import dispatch_capture, route_headless_capture  # noqa: F401
 from app.services.household import normalize_circle
-from app.services.ingest import enqueue_ingest_job, ingest_file_from_path, update_document_progress
-from app.services.input_classifier import classify_capture_input
+from app.services.ingest import enqueue_ingest_job, update_document_progress
 from app.storage import get_storage
 
 logger = logging.getLogger(__name__)
+
+
+def _stage_attachments_to_storage(
+    storage: Any,
+    effective_attachments: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Upload local temp files to BlobStore and return serializable staged-file descriptors."""
+    staged_files: list[dict[str, Any]] = []
+    for att in effective_attachments:
+        fp = Path(att["file_path"])
+        fname = str(att.get("filename") or fp.name)
+        ctype = str(att.get("content_type") or "application/octet-stream")
+        chash = str(att.get("content_hash") or hashlib.sha256(fp.read_bytes()).hexdigest())
+        size_bytes = int(att.get("size_bytes") or fp.stat().st_size)
+        bucket, key = storage.upload_file_path(fp, fname, chash, content_type=ctype)
+        item: dict[str, Any] = {
+            "filename": fname,
+            "content_type": ctype,
+            "content_hash": chash,
+            "size_bytes": size_bytes,
+            "bucket": bucket,
+            "s3_key": key,
+        }
+        if att.get("title"):
+            item["title"] = str(att["title"])
+        if att.get("caption"):
+            item["caption"] = str(att["caption"])
+        staged_files.append(item)
+    return staged_files
+
+
+def _tracking_source_type(staged_files: list[dict[str, Any]]) -> str:
+    first_ctype = (staged_files[0]["content_type"] if staged_files else "").lower()
+    first_fname = (staged_files[0]["filename"] if staged_files else "").lower()
+    if "pdf" in first_ctype or first_fname.endswith(".pdf"):
+        return "pdf"
+    if first_ctype.startswith("image/"):
+        return "photo"
+    if first_ctype.startswith("audio/"):
+        return "audio"
+    return "other"
 
 
 def enqueue_smart_capture(
@@ -44,7 +87,7 @@ def enqueue_smart_capture(
     visibility: str = "household",
     domain: str = "household",
 ) -> dict[str, Any]:
-    """Stage uploaded files to BlobStore, create a queued `smart_capture` job & return immediately."""
+    """Interactive chat wrapper: stage files to BlobStore, create placeholder reply & queue `smart_capture`."""
     storage = get_storage()
     if not storage.enabled:
         raise RuntimeError("BlobStore is not enabled; cannot enqueue async smart_capture.")
@@ -52,25 +95,7 @@ def enqueue_smart_capture(
     batch_id = uuid4().hex[:12]
     resolved_vis = normalize_circle(visibility, "household")
     clean_text = (text or "").strip()
-
-    staged_files: list[dict[str, Any]] = []
-    for att in effective_attachments:
-        fp = Path(att["file_path"])
-        fname = str(att.get("filename") or fp.name)
-        ctype = str(att.get("content_type") or "application/octet-stream")
-        chash = str(att.get("content_hash") or hashlib.sha256(fp.read_bytes()).hexdigest())
-        size_bytes = int(att.get("size_bytes") or fp.stat().st_size)
-        bucket, key = storage.upload_file_path(fp, fname, chash, content_type=ctype)
-        staged_files.append(
-            {
-                "filename": fname,
-                "content_type": ctype,
-                "content_hash": chash,
-                "size_bytes": size_bytes,
-                "bucket": bucket,
-                "s3_key": key,
-            }
-        )
+    staged_files = _stage_attachments_to_storage(storage, effective_attachments)
 
     filenames = [f["filename"] for f in staged_files]
     if len(filenames) > 1:
@@ -87,7 +112,6 @@ def enqueue_smart_capture(
         "You can keep using Krakari; this message will update automatically when ready."
     )
 
-    # Create user + placeholder assistant messages first so we can link assistant_message_id to the job
     user_meta: dict[str, Any] = {"batch_id": batch_id}
     if resolved_vis != "household":
         user_meta["visibility"] = resolved_vis
@@ -121,10 +145,9 @@ def enqueue_smart_capture(
         ).fetchone()
         assistant_msg_id = str(assistant_row["id"])
 
-        # Create tracking document row in `smart_capture` domain (excluded from household Timeline/Library/RAG
-        # but visible in the top-bar Upload Activity Pill and kept for review)
         job_payload = {
             "batch_id": batch_id,
+            "headless": False,
             "thread_id": str(thread_id),
             "assistant_message_id": assistant_msg_id,
             "owner_user": owner_user,
@@ -138,19 +161,9 @@ def enqueue_smart_capture(
             "doc_date": doc_date.isoformat() if doc_date else None,
             "visibility": resolved_vis,
             "staged_files": staged_files,
+            "allow_text_classification": False,
         }
         tracking_hash = hashlib.sha256(f"smart_capture:{batch_id}:{uuid4().hex}".encode("utf-8")).hexdigest()
-        first_ctype = (staged_files[0]["content_type"] if staged_files else "").lower()
-        first_fname = (staged_files[0]["filename"] if staged_files else "").lower()
-        if "pdf" in first_ctype or first_fname.endswith(".pdf"):
-            tracking_source_type = "pdf"
-        elif first_ctype.startswith("image/"):
-            tracking_source_type = "photo"
-        elif first_ctype.startswith("audio/"):
-            tracking_source_type = "audio"
-        else:
-            tracking_source_type = "other"
-
         doc_row = conn.execute(
             """
             INSERT INTO documents (
@@ -166,7 +179,7 @@ def enqueue_smart_capture(
             RETURNING id
             """,
             (
-                tracking_source_type,
+                _tracking_source_type(staged_files),
                 f"Upload: {label}",
                 "Queued for background classification & extraction",
                 tracking_hash,
@@ -205,6 +218,104 @@ def enqueue_smart_capture(
     }
 
 
+def enqueue_headless_smart_capture(
+    *,
+    owner_user: str,
+    visibility: str = "household",
+    user_circles: list[str] | None = None,
+    explicit_domain: str | None = None,
+    category: str | None = None,
+    title: str | None = None,
+    caption: str | None = None,
+    text: str | None = None,
+    tags: list[str] | None = None,
+    attachments: list[dict[str, Any]] | None = None,
+    external_source: str | None = None,
+    external_id: str | None = None,
+    external_url: str | None = None,
+    priority: int = 1,
+    allow_text_classification: bool = True,
+    notify_deal_matches: bool = True,
+    suggestion_id: str | None = None,
+) -> dict[str, Any]:
+    """Non-blocking headless wrapper: stage attachments to S3 and enqueue `smart_capture` with zero chat messages.
+
+    Used by interactive HTTP triggers (e.g. `Vault -> Inbox` Save button) when heavy attachments
+    are present so large circular PDFs / quotes never block or time out the HTTP request.
+    """
+    storage = get_storage()
+    if not storage.enabled:
+        raise RuntimeError("BlobStore is not enabled; cannot enqueue headless smart_capture.")
+
+    batch_id = uuid4().hex[:12]
+    resolved_vis = normalize_circle(visibility, "household")
+    clean_text = (text or "").strip()
+    staged_files = _stage_attachments_to_storage(storage, list(attachments or []))
+
+    label = (title or (staged_files[0]["filename"] if staged_files else "Headless capture"))[:140]
+    job_payload = {
+        "batch_id": batch_id,
+        "headless": True,
+        "owner_user": owner_user,
+        "user_circles": list(user_circles or ["household"]),
+        "explicit_domain": explicit_domain or "household",
+        "category": category,
+        "title": title,
+        "caption": caption,
+        "text": clean_text,
+        "tags": list(tags or []),
+        "visibility": resolved_vis,
+        "staged_files": staged_files,
+        "external_source": external_source,
+        "external_id": external_id,
+        "external_url": external_url,
+        "priority": priority,
+        "allow_text_classification": allow_text_classification,
+        "notify_deal_matches": notify_deal_matches,
+        "suggestion_id": suggestion_id,
+    }
+    tracking_hash = hashlib.sha256(f"smart_capture_headless:{batch_id}:{uuid4().hex}".encode("utf-8")).hexdigest()
+    with get_conn() as conn:
+        doc_row = conn.execute(
+            """
+            INSERT INTO documents (
+                source_type, title, summary, raw_text, category, people, entities, tags,
+                content_hash, ingested_by, owner_user, visibility, domain,
+                status, progress_stage, progress_detail, metadata
+            )
+            VALUES (
+                %s, %s, %s, '', 'general', '{}', '{}', '{}',
+                %s, %s, %s, %s, 'smart_capture',
+                'queued', 'queued', %s::jsonb, %s::jsonb
+            )
+            RETURNING id
+            """,
+            (
+                _tracking_source_type(staged_files) if staged_files else "note",
+                label,
+                "Queued for background classification & extraction",
+                tracking_hash,
+                owner_user,
+                owner_user,
+                resolved_vis,
+                json.dumps({"message": f"Queued {label} for classification…", "percent": 5}),
+                json.dumps({"smart_capture": job_payload}),
+            ),
+        ).fetchone()
+        tracking_doc_id = str(doc_row["id"])
+        conn.commit()
+
+    enqueue_ingest_job(tracking_doc_id, priority=priority, job_type="smart_capture")
+    return {
+        "ok": True,
+        "queued": True,
+        "document_id": tracking_doc_id,
+        "domain": "smart_capture",
+        "visibility": resolved_vis,
+        "attachments_queued": len(staged_files),
+    }
+
+
 def _update_chat_assistant_message(
     assistant_message_id: str,
     *,
@@ -238,7 +349,7 @@ def _update_chat_assistant_message(
 
 
 def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
-    """Worker handler for `job_type='smart_capture'`: classify & route staged uploads."""
+    """Worker handler for `job_type='smart_capture'` (both interactive chat & headless payloads)."""
     with get_conn() as conn:
         row = conn.execute(
             "SELECT id, title, metadata FROM documents WHERE id = %s::uuid",
@@ -255,6 +366,7 @@ def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
     staged_files: list[dict[str, Any]] = payload.get("staged_files") or []
     assistant_msg_id = str(payload.get("assistant_message_id") or "")
     thread_id = str(payload.get("thread_id") or "")
+    suggestion_id = str(payload.get("suggestion_id") or "") or None
     owner_user = str(payload.get("owner_user") or get_settings().default_user)
     user_circles = payload.get("user_circles") or ["household"]
     visibility = str(payload.get("visibility") or "household")
@@ -263,8 +375,15 @@ def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
     title = payload.get("title")
     category = payload.get("category")
     entities = payload.get("entities") or None
+    tags = payload.get("tags") or None
     doc_date = datetime.fromisoformat(payload["doc_date"]) if payload.get("doc_date") else None
     explicit_domain = str(payload.get("explicit_domain") or "household")
+    external_source = payload.get("external_source")
+    external_id = payload.get("external_id")
+    external_url = payload.get("external_url")
+    allow_text_classification = bool(payload.get("allow_text_classification", False))
+    notify_deal_matches = bool(payload.get("notify_deal_matches", True))
+    priority = int(payload.get("priority") or 1)
 
     storage = get_storage()
     tmp_paths: list[Path] = []
@@ -273,9 +392,12 @@ def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
     update_document_progress(
         tracking_doc_id,
         "classifying",
-        {"message": f"Classifying {len(staged_files)} uploaded file(s)…", "percent": 20},
+        {"message": f"Classifying {len(staged_files) or 1} item(s)…", "percent": 20},
         status="processing",
     )
+
+    def _progress(stage: str, detail: dict[str, Any]) -> None:
+        update_document_progress(tracking_doc_id, stage, detail, status="processing")
 
     try:
         for sf in staged_files:
@@ -286,225 +408,39 @@ def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
             storage.download_to_path(sf["bucket"], sf["s3_key"], tmp_path)
             local_attachments.append({**sf, "file_path": tmp_path})
 
-        classification = classify_capture_input(
+        outcome = dispatch_capture(
+            owner_user=owner_user,
+            visibility=visibility,
+            user_circles=user_circles,
             explicit_domain=explicit_domain,
             category=category,
-            visibility=visibility,
             title=title,
             caption=caption,
             text=clean_text,
+            entities=entities,
+            tags=tags,
+            doc_date=doc_date,
             attachments=local_attachments,
+            external_source=external_source,
+            external_id=external_id,
+            external_url=external_url,
+            priority=priority,
+            cleanup_attachments=False,
+            allow_text_classification=allow_text_classification,
+            notify_deal_matches=notify_deal_matches,
+            progress_cb=_progress,
         )
-
-        # Route 1: Store Circular / Weekly Deals -> isolated `kitchen_deals`
-        if classification.domain == "kitchen_deals":
-            from app.services.kitchen_deals import ingest_circular_deals
-
-            update_document_progress(
-                tracking_doc_id,
-                "extracting",
-                {"message": "Detected store circular — extracting deals…", "percent": 50},
-                status="processing",
-            )
-            upload_tuples = [
-                (
-                    str(att["filename"]),
-                    Path(att["file_path"]).read_bytes(),
-                    str(att.get("content_type") or "application/octet-stream"),
-                )
-                for att in local_attachments[:6]
-            ]
-            def _circular_progress(stage: str, detail: dict[str, Any]) -> None:
-                pct = detail.get("percent")
-                if pct is None and stage == "ocr":
-                    done = int(detail.get("done") or 0)
-                    total = max(1, int(detail.get("total") or 1))
-                    pct = 45 + int(40 * (done / total))
-                elif pct is None:
-                    pct = 40
-                msg = detail.get("message") or "Processing store circular…"
-                update_document_progress(
-                    tracking_doc_id,
-                    stage,
-                    {**detail, "message": f"Store circular: {msg}", "percent": min(95, int(pct))},
-                    status="processing",
-                )
-
-            circular_res = ingest_circular_deals(
-                files=upload_tuples or None,
-                raw_text="\n".join(p for p in (caption, clean_text) if p) or None,
-                visibility=visibility,
-                current_user=owner_user,
-                user_circles=user_circles,
-                notify_matches=True,
-                progress_cb=_circular_progress,
-            )
-            store_name = circular_res["store"]
-            deal_count = circular_res["imported_count"]
-            valid_until = circular_res["valid_until"]
-            all_expired = bool(circular_res.get("all_expired"))
-            matches = circular_res.get("matches") or []
-            deals_preview = circular_res.get("deals") or []
-
-            expiry_note = (
-                f"Note: printed dates ended **{valid_until}** — enable **Show expired** in Kitchen Deals to view them"
-                if all_expired
-                else f"auto-expires after **{valid_until}**, kept strictly out of main household records"
-            )
-            prefix = "Detected **Store Circular / Weekly Deals** — e" if classification.method == "llm" else "E"
-            lines = [
-                f"{prefix}xtracted **{deal_count} deal{'s' if deal_count != 1 else ''}** from **{store_name}** ({expiry_note})."
-            ]
-            if matches:
-                lines.append("\n**Matches your shopping lists & low pantry items:**")
-                for m in matches[:6]:
-                    price = f" ({m['sale_price']})" if m.get("sale_price") else ""
-                    reason = ", ".join(m.get("matched_reasons") or [])
-                    lines.append(f"- **{m['item_name']}**{price} — {reason}")
-            if deals_preview:
-                lines.append("\n**Highlights:**")
-                for d in deals_preview[:6]:
-                    price = f" — {d['sale_price']}" if d.get("sale_price") else ""
-                    lines.append(f"- {d['item_name']}{price}")
-            lines.append("\n[Open Deals & Meal Plan →](/kitchen?tab=deals)")
-
-            if assistant_msg_id:
-                _update_chat_assistant_message(
-                    assistant_msg_id,
-                    content="\n".join(lines),
-                    tool_calls=["smart_capture", "ingest_circular_deals"],
-                    metadata={
-                        "domain": "kitchen_deals",
-                        "smart_capture_status": "done",
-                        "store": store_name,
-                        "imported_count": deal_count,
-                        "match_count": len(matches),
-                        "all_expired": all_expired,
-                    },
-                    thread_id=thread_id,
-                    new_thread_title=f"{store_name} Weekly Deals",
-                )
-
-            final_title = f"{store_name} Circular ({deal_count} deals)"
-            with get_conn() as conn:
-                conn.execute(
-                    """
-                    UPDATE documents
-                    SET title = %s,
-                        summary = %s,
-                        status = 'processed',
-                        progress_stage = 'done',
-                        progress_detail = %s::jsonb,
-                        updated_at = now()
-                    WHERE id = %s::uuid
-                    """,
-                    (
-                        final_title,
-                        f"Extracted {deal_count} deals from {store_name} (valid until {valid_until})",
-                        json.dumps({"message": f"Extracted {deal_count} deals from {store_name}", "percent": 100}),
-                        str(tracking_doc_id),
-                    ),
-                )
-                conn.commit()
-
-            return IngestResponse(
-                document_id=UUID(str(tracking_doc_id)),
-                title=final_title,
-                summary=f"Extracted {deal_count} deals from {store_name}",
-                category="kitchen_deals",
-                chunks_created=0,
-                events_created=0,
-                status="processed",
-            )
-
-        # Route 2: Kitchen Recipe (`kitchen`) or Standard Household Record (`household`)
-        target_domain = "kitchen" if classification.domain == "kitchen" else "household"
-        update_document_progress(
-            tracking_doc_id,
-            "extracting",
-            {
-                "message": (
-                    f"Detected recipe — importing {len(local_attachments)} file(s) into Recipes…"
-                    if target_domain == "kitchen"
-                    else f"Indexing {len(local_attachments)} file(s) into Household Library…"
-                ),
-                "percent": 45,
-            },
-            status="processing",
-        )
-
-        captures: list[dict[str, Any]] = []
-        total_chunks = 0
-        total_events = 0
-        for idx, att in enumerate(local_attachments):
-            res = ingest_file_from_path(
-                file_path=Path(att["file_path"]),
-                filename=str(att["filename"]),
-                content_type=att.get("content_type"),
-                content_hash=att.get("content_hash"),
-                size_bytes=att.get("size_bytes"),
-                title=title if len(local_attachments) == 1 else None,
-                caption=caption or clean_text or None,
-                category=category,
-                entities=entities,
-                doc_date=doc_date,
-                ingested_by=owner_user,
-                owner_user=owner_user,
-                visibility=visibility,
-                domain=target_domain,
-                cleanup_file=False,
-                user_circles=user_circles,
-            )
-            total_chunks += res.chunks_created
-            total_events += res.events_created
-            captures.append(
-                {
-                    "document_id": str(res.document_id),
-                    "title": res.title,
-                    "summary": res.summary,
-                    "category": res.category,
-                    "domain": target_domain,
-                    "status": res.status,
-                    "chunks_created": res.chunks_created,
-                    "events_created": res.events_created,
-                    "filename": att["filename"],
-                }
-            )
-            pct = 45 + int(50 * ((idx + 1) / max(1, len(local_attachments))))
-            update_document_progress(
-                tracking_doc_id,
-                "extracting",
-                {"message": f"Processed {idx + 1}/{len(local_attachments)} files…", "percent": pct},
-                status="processing",
-            )
-
-        if target_domain == "kitchen":
-            summary_text = (
-                f"Detected **Kitchen Recipe** — saved **{len(captures)} file{'s' if len(captures) != 1 else ''}** "
-                "into your isolated Recipes Vault.\n\n[Open Recipes →](/kitchen?tab=recipes)"
-            )
-        else:
-            titles_list = ", ".join(f"**{c['title']}**" for c in captures[:4])
-            summary_text = (
-                f"Saved and indexed **{len(captures)} file{'s' if len(captures) != 1 else ''}**: {titles_list}"
-                + (f" ({total_events} timeline event{'s' if total_events != 1 else ''} extracted)." if total_events else ".")
-            )
 
         if assistant_msg_id:
             _update_chat_assistant_message(
                 assistant_msg_id,
-                content=summary_text,
-                tool_calls=["smart_capture", "ingest_file"],
-                metadata={
-                    "domain": target_domain,
-                    "smart_capture_status": "done",
-                    "captures": captures,
-                },
+                content=outcome.chat_markdown,
+                tool_calls=outcome.chat_tool_calls or ["smart_capture"],
+                metadata=outcome.chat_metadata or {"domain": outcome.domain, "smart_capture_status": "done"},
                 thread_id=thread_id,
-                new_thread_title=captures[0]["title"] if captures else None,
+                new_thread_title=outcome.thread_title,
             )
 
-        done_title = captures[0]["title"] if len(captures) == 1 else f"Saved {len(captures)} files"
         with get_conn() as conn:
             conn.execute(
                 """
@@ -518,21 +454,34 @@ def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
                 WHERE id = %s::uuid
                 """,
                 (
-                    done_title,
-                    summary_text[:240],
-                    json.dumps({"message": f"Completed {len(captures)} file(s)", "percent": 100}),
+                    outcome.title,
+                    outcome.summary[:240],
+                    json.dumps({"message": outcome.title or "Completed", "percent": 100}),
                     str(tracking_doc_id),
                 ),
             )
+            if suggestion_id and outcome.document_id:
+                try:
+                    UUID(str(outcome.document_id))
+                    conn.execute(
+                        """
+                        UPDATE gmail_sync_suggestions
+                        SET document_id = %s::uuid
+                        WHERE id = %s::uuid
+                        """,
+                        (str(outcome.document_id), suggestion_id),
+                    )
+                except ValueError:
+                    pass
             conn.commit()
 
         return IngestResponse(
             document_id=UUID(str(tracking_doc_id)),
-            title=done_title,
-            summary=summary_text[:240],
-            category=target_domain,
-            chunks_created=total_chunks,
-            events_created=total_events,
+            title=outcome.title,
+            summary=outcome.summary[:240],
+            category=outcome.category,
+            chunks_created=outcome.chunks_created,
+            events_created=outcome.events_created,
             status="processed",
         )
     except Exception as exc:

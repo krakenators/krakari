@@ -126,3 +126,41 @@ def test_classifier_skips_cloud_llm_for_private_financial_or_local_only(tmp_path
             mock_router.extract_json.assert_not_called()
     finally:
         get_settings.cache_clear()
+
+
+def test_private_headless_text_classifies_via_pii_shield_without_raw_images(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_MODEL", "gemini-3.5-flash")
+    monkeypatch.setenv("PII_SHIELD_ENABLED", "true")
+    monkeypatch.setenv("PII_PRIVACY_POLICY", "tokenized_cloud")
+    get_settings.cache_clear()
+
+    photo = tmp_path / "dinner.jpg"
+    photo.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+    mock_router = MagicMock()
+    mock_router.extract_json.return_value = {
+        "domain": "kitchen",
+        "confidence": 0.93,
+        "reason": "Cooking recipe with ingredients and instructions",
+    }
+
+    try:
+        with patch("app.services.input_classifier.get_llm_router", return_value=mock_router):
+            res = classify_capture_input(
+                explicit_domain="household",
+                visibility="private",
+                title="Email: Grandma's Chili",
+                text=(
+                    "Ingredients: 2 lbs ground beef, 2 cans kidney beans, 1 can diced tomatoes, "
+                    "2 tbsp chili powder, 1 diced onion. Directions: brown beef with onion, add spices, simmer 45 min."
+                ),
+                attachments=[{"file_path": photo, "filename": photo.name, "content_type": "image/jpeg"}],
+                allow_text_classification=True,
+            )
+            assert res.domain == "kitchen"
+            assert res.method == "llm"
+            # Raw image pixels MUST NOT be sent to cloud vision when visibility='private'
+            assert mock_router.extract_json.call_args.kwargs["images"] is None
+    finally:
+        get_settings.cache_clear()

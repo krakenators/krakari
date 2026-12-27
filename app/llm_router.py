@@ -29,6 +29,7 @@ from app.services.pii_shield import (
     PIITokenMap,
     redact_openai_messages,
     redact_text_for_policy,
+    rehydrate_json_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -490,7 +491,7 @@ class LLMRouter:
                 temperature=temperature,
             )
             if tmap.has_tokens:
-                raw = tmap.rehydrate(raw)
+                raw = rehydrate_json_text(raw, tmap)
             return _parse_json_object(raw)
 
         client = OpenAI(base_url=cfg.base_url, api_key=cfg.api_key or "ollama", timeout=60.0)
@@ -522,7 +523,7 @@ class LLMRouter:
         resp = client.chat.completions.create(**kwargs)  # type: ignore[arg-type]
         raw = (resp.choices[0].message.content or "{}").strip()
         if tmap.has_tokens:
-            raw = tmap.rehydrate(raw)
+            raw = rehydrate_json_text(raw, tmap)
         return _parse_json_object(raw)
 
     def web_search(self, prompt: str, *, max_sources: int = 10) -> dict[str, Any]:

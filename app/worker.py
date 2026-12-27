@@ -20,6 +20,7 @@ from app.config import get_settings
 from app.db import close_pool, get_conn, init_pool
 from app.observability import record_worker_job, start_metrics_http_server
 from app.registries import job_registry
+from app.services.bootstrap import bootstrap_domain_plugins
 from app.services.ingest import process_queued_document, update_document_progress
 from app.services.kitchen import process_queued_recipe
 from app.services.smart_capture import process_smart_capture
@@ -34,6 +35,7 @@ def _register_default_jobs() -> None:
 
 
 _register_default_jobs()
+bootstrap_domain_plugins()
 
 logging.basicConfig(
     level=logging.INFO,
