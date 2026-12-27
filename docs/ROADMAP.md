@@ -226,6 +226,31 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 
 ---
 
+## Future Enhancements — Multi-Role Household & Platform Polish
+> **Goal:** Not required for day-to-day parent use today, but high-leverage enhancements that evolve Krakari from a great two-parent hub into an effortless, airtight operating system for a full multi-role household (parents, kids, nannies, housekeepers, and guests) while keeping the codebase lean and auditable over years of growth.
+
+### Multi-Role Household & Staff Experience *(Parents, Kids, Nanny & Housekeeper)*
+- [ ] **Explicit Least-Privilege Circle Membership (`app/services/household.py`):** Remove the unconditional `"household"` grant from `shared_circles_for_sql()` so scoped roles (`caregivers`, `housekeeping`, `kids`, `guests`) only see circles explicitly assigned to them — keeping quotes, travel itineraries, medical bills, and parent records isolated from staff accounts
+- [ ] **Enforce `visibility` & `domain` Scoping on `entities` (`app/services/entities.py`, `app/routers/entities.py`):** Wire migration `006`'s existing `entities.visibility` and `entities.domain` columns into `list_entities`, `get_entity_by_id`, `lookup_entity`, `upsert_derived_entities`, and LLM ontology prompt generation so private, financial, health, and parent entities never leak across circles
+- [ ] **Role Capabilities, Nav Scoping & AI Spend Guardrails:** Add lightweight per-role capabilities (`allowed_domains`, `can_delete_shared`, `can_capture_docs`, `can_use_ai_chat`, optional daily LLM quota) and hide inaccessible nav tabs so a housekeeper or young child gets a calm, focused 2-screen mobile experience instead of the full parent command center
+- [ ] **Sub-Calendar Circle Mapping:** Map specific Google sub-calendars (e.g., `Kids & School` → `caregivers`, `House & Maintenance` → `housekeeping`) into role-scoped Daily Briefings instead of exposing an entire shared family calendar
+- [ ] **Shift Handoff & Issue Reporting Loop:** Low-friction 1-tap **"Leave a Handoff / Report an Issue"** flow (note + optional photo) for nannies and housekeepers that surfaces on both parents' evening Briefing and optionally proposes follow-up tasks (e.g., leaky guest sink, school poster board)
+- [ ] **Zero-AI, Offline-Cached "Fridge Door" Essentials Card:** Deterministic, pinned emergency & quick-reference card at the top of `Today` scoped per circle (Nanny: child allergies, pediatrician, emergency contacts, home address; Housekeeper: entry/alarm notes, surface/appliance care, water/breaker shutoffs) — instant load with zero LLM latency
+- [ ] **Per-User Language & Automatic Translation:** Optional `preferred_language` profile setting so parents author checklists and house-care notes in English while staff read checklists, query home care notes, and submit handoffs in their native language automatically
+- [ ] **1-Click Staff Offboarding:** Single Admin action that deactivates the member, revokes all active sessions and Web Push subscriptions immediately, records their circle access history, and preserves notes/list items they contributed
+
+### Backend Architecture Consolidation & Hygiene
+- [ ] **Unify `LLMClient` & `LLMRouter` (`app/llm.py`, `app/llm_router.py`):** Consolidate the two parallel OpenAI/Anthropic/PII-Shield/JSON-rehydration stacks into one shared transport layer with reused HTTP client pools and uniform provider support (so Anthropic, Gemini, OpenAI, and Ollama work identically across chat, extraction, and recipes)
+- [ ] **Complete `ToolRegistry` Migration & Service Decomposition (`app/services/chat.py`, `ingest.py`, `connectors.py`):** Move the remaining ~540-line `_build_tool_executor()` built-in tool closures out of `chat.py` into self-contained `ToolRegistry` registrations (mirroring `kitchen_deals.py` and `kitchen_recipes.py`) and split oversized monolith modules into focused files
+- [ ] **Entity Ontology Hygiene & Promotion Threshold:** Prevent multi-year directory bloat (`100+` auto-created one-off vendor/concept stubs) via promotion thresholds, suggested merges, or a Core-vs-Auto archive tier so Contexts and LLM prompts stay sharp
+- [ ] **Error Observability & Idle Runtime Cleanup:** Surface degraded connector, notification, and object-link failures explicitly instead of silently swallowing broad `except Exception` blocks; add adaptive backoff to idle `GET /api/queue/activity` polling to protect the DB pool (`max_size=10`); clean up per-PDF `RapidOCR is missing` log warnings
+
+### Frontend Consolidation & Automated UI Confidence
+- [ ] **Retire Duplicate Legacy Vault Routes:** Consolidate overlapping standalone pages (`/directory`, `/timeline`, `/library`) into shared components or redirects into `/vault?tab=...` to eliminate ~2,900 lines of duplicated UI state and feature drift; decompose large views (`kitchen/+page.svelte`, `OmniComposer.svelte`, `client.ts`)
+- [ ] **Lightweight Frontend Unit Test Suite (`Vitest`):** Add fast Vitest coverage in CI alongside `svelte-check` for security- and UX-critical helpers (`markdown.ts` DOMPurify URI/link handling, API parsers, capture state transitions)
+
+---
+
 ## Backlog & Quality-of-Life Polish
 
 ### Mobile, Auth & Infrastructure
@@ -247,6 +272,10 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 ---
 
 ## Recently Completed
+- [x] **Gmail 1-Tap Inbox Triage, Unified `CaptureDomainRegistry` & Kitchen Precision (`v0.11.0`, Prod & Dev):**
+  - **2-Lane Gmail Sync & `Vault → Inbox` (`migrations/015_gmail_sync_suggestions.sql`):** Per-account sync modes (`label_and_review` default, `label_and_auto`, `label_only`), fail-closed missing label safety, `DRAFT`/`SPAM`/`TRASH`/`SENT` filtering, `labelAdded` history support, PII-shielded metadata relevance classifier, 25 MiB attachment downloading & ingestion, thread-level suggestion deduplication, and non-blocking async S3 saves from `Vault → Inbox`.
+  - **Unified Plugin Capture Architecture:** Consolidated interactive OmniComposer uploads, sync chat notes, and headless Gmail sync behind a single domain-agnostic `capture_router.dispatch_capture()` core backed by `CaptureDomainRegistry`, shared API + Worker startup `bootstrap.py`, automatic Domain Access Policy visibility clamping (`resolve_domain_visibility()`), and self-contained `kitchen_deals` and `kitchen_recipes` capture plugins (extracting structured recipe titles, ingredients, steps, and S3 originals).
+  - **PII, UI & Deal Matching Polish:** JSON-safe PII rehydration (`rehydrate_json_text()`) across `LLMClient` and `LLMRouter`, clickable internal markdown links in Chat (`/kitchen?tab=deals`, `/kitchen?tab=recipes`), `Private`/circle visibility badges on Vault `Documents` & `Timeline` cards, and high-precision grocery deal-to-ingredient matching with LLM `deal_id` validation.
 - [x] **Shared Household Google Accounts & Plain-Text In-App Email Viewer (`v0.10.0`, Prod & Dev):**
   - Admin-managed shared Google Calendar & Gmail accounts scoped by circle (`migrations/014_shared_connectors.sql`, `prompt=select_account consent`, full Policy editor, read-only Settings summary, multi-account Today's Briefing, optional `account` selector in chat tools, and scheduled background Gmail sync).
   - Direct `authuser`-scoped Gmail & Calendar deep links on synced records (`external_url`) and chat tools (`gmail_url`), plus a mobile-first **plain-text-only In-App Email Reader Drawer** (`GET /api/connectors/google/emails/{lookup,id}` with `Cache-Control: no-store` and zero HTML/iframe/tracking-pixel surface) for reading flight/reservation emails directly from Today's Briefing.
