@@ -759,7 +759,7 @@ def list_pending_gmail_suggestions(
     if not username:
         return []
     allowed_circles = shared_circles_for_sql(user_circles)
-    lim = max(1, min(int(limit or 12), 30))
+    lim = max(1, min(int(limit or 12), 50))
     try:
         with get_conn() as conn:
             rows = conn.execute(
@@ -913,6 +913,34 @@ def dismiss_gmail_suggestion(
         )
         conn.commit()
     return {"ok": True, "dismissed": True}
+
+
+def dismiss_all_pending_gmail_suggestions(
+    *,
+    username: str,
+    user_circles: list[str] | None = None,
+) -> dict[str, Any]:
+    """Dismiss all currently pending Gmail suggestions visible to `username`."""
+    allowed_circles = shared_circles_for_sql(user_circles)
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            UPDATE gmail_sync_suggestions
+            SET status = 'dismissed',
+                acted_by = %s,
+                acted_at = now()
+            WHERE status = 'pending'
+              AND (
+                  visibility = 'household'
+                  OR lower(owner_user) = lower(%s)
+                  OR visibility = ANY(%s)
+              )
+            RETURNING id
+            """,
+            (username, username, allowed_circles),
+        ).fetchall()
+        conn.commit()
+    return {"ok": True, "dismissed_count": len(rows)}
 
 
 def process_due_connector_syncs(now_utc: datetime | None = None) -> dict[str, int]:

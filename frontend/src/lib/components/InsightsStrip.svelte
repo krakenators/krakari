@@ -439,77 +439,6 @@
 							</div>
 						{/if}
 
-						{#if gmailSuggestions.length > 0}
-							<div class="mb-3 space-y-1.5">
-								<div class="flex items-center justify-between gap-2">
-									<span class="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-300">
-										<Mail class="h-3.5 w-3.5" />
-										<span>Suggested from Gmail ({gmailSuggestions.length})</span>
-									</span>
-									<span class="text-[11px] text-stone-500 dark:text-stone-400">
-										1-tap Save to Vault or Dismiss
-									</span>
-								</div>
-								<div class="grid gap-1.5 sm:grid-cols-2">
-									{#each gmailSuggestions.slice(0, 4) as sug (sug.id)}
-										{@const isBusy = busyActionId === `sug:${sug.id}`}
-										<div class="flex min-w-0 items-start justify-between gap-2 rounded-xl border border-amber-200/80 bg-white/90 px-2.5 py-2 dark:border-amber-500/25 dark:bg-stone-900/60">
-											<div class="min-w-0 flex-1">
-												<button
-													type="button"
-													onclick={() => previewSuggestion(sug)}
-													title="Preview email text in Krakari"
-													class="block w-full truncate text-left text-xs font-medium text-stone-900 transition hover:text-amber-700 hover:underline dark:text-stone-100 dark:hover:text-amber-300"
-												>
-													{sug.subject}
-												</button>
-												<p class="truncate text-[11px] text-stone-500 dark:text-stone-400">
-													{shortSender(sug.sender)}
-													{#if sug.triage_reason}
-														• {sug.triage_reason}
-													{/if}
-												</p>
-												<div class="mt-1 flex flex-wrap items-center gap-1">
-													{#if sug.triage_category && sug.triage_category !== 'other'}
-														<span class="rounded-full bg-amber-100/90 px-1.5 py-0.5 text-[10px] font-medium capitalize text-amber-900 dark:bg-amber-500/20 dark:text-amber-300">
-															{sug.triage_category}
-														</span>
-													{/if}
-													{#if sug.account_label}
-														<span class="max-w-36 truncate rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-600 dark:bg-stone-800 dark:text-stone-400">
-															{sug.account_label}
-														</span>
-													{/if}
-												</div>
-											</div>
-											<div class="flex shrink-0 items-center gap-1">
-												<button
-													type="button"
-													disabled={isBusy}
-													onclick={() => saveGmailSuggestion(sug)}
-													title="Save this email to Krakari Vault"
-													class="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50"
-												>
-													<Check class="h-2.5 w-2.5" />
-													<span>Save</span>
-												</button>
-												<button
-													type="button"
-													disabled={isBusy}
-													onclick={() => dismissGmailSuggestion(sug)}
-													title="Dismiss suggestion"
-													aria-label={`Dismiss ${sug.subject}`}
-													class="inline-flex items-center justify-center rounded-full border border-stone-200 p-1 text-stone-500 transition hover:bg-stone-100 hover:text-stone-800 disabled:opacity-50 dark:border-stone-700 dark:text-stone-400 dark:hover:bg-stone-800"
-												>
-													<X class="h-2.5 w-2.5" />
-												</button>
-											</div>
-										</div>
-									{/each}
-								</div>
-							</div>
-						{/if}
-
 						<div class="grid gap-3 md:grid-cols-2">
 							<!-- Open Tasks / Needs Attention -->
 							{#if openTasks.length > 0}
@@ -624,6 +553,84 @@
 								</div>
 							{/if}
 						</div>
+
+						{#if gmailSuggestions.length > 0}
+							<div
+								class="{calendarToday.length > 0 || openTasks.length > 0 || expiringPantry.length > 0
+									? 'mt-3 border-t border-amber-200/70 pt-3 dark:border-amber-500/20'
+									: ''} space-y-1.5"
+							>
+								<div class="flex items-center justify-between gap-2">
+									<span class="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-300">
+										<Mail class="h-3.5 w-3.5" />
+										<span>Suggested from Gmail ({gmailSuggestions.length})</span>
+									</span>
+									<a
+										href="/vault?tab=inbox"
+										class="text-[11px] font-medium text-amber-700 hover:underline dark:text-amber-400"
+									>
+										{gmailSuggestions.length > 2 ? `Review all (${gmailSuggestions.length}) →` : 'Open Inbox →'}
+									</a>
+								</div>
+								<div class="grid gap-1.5 sm:grid-cols-2">
+									{#each gmailSuggestions.slice(0, 2) as sug (sug.id)}
+										{@const isBusy = busyActionId === `sug:${sug.id}`}
+										<div class="flex min-w-0 items-start justify-between gap-2 rounded-xl border border-amber-200/80 bg-white/90 px-2.5 py-2 dark:border-amber-500/25 dark:bg-stone-900/60">
+											<div class="min-w-0 flex-1">
+												<button
+													type="button"
+													onclick={() => previewSuggestion(sug)}
+													title="Preview email text in Krakari"
+													class="block w-full truncate text-left text-xs font-medium text-stone-900 transition hover:text-amber-700 hover:underline dark:text-stone-100 dark:hover:text-amber-300"
+												>
+													{sug.subject}
+												</button>
+												<p class="truncate text-[11px] text-stone-500 dark:text-stone-400">
+													{shortSender(sug.sender)}
+													{#if sug.triage_reason}
+														• {sug.triage_reason}
+													{/if}
+												</p>
+												<div class="mt-1 flex flex-wrap items-center gap-1">
+													{#if sug.triage_category && sug.triage_category !== 'other'}
+														<span class="rounded-full bg-amber-100/90 px-1.5 py-0.5 text-[10px] font-medium capitalize text-amber-900 dark:bg-amber-500/20 dark:text-amber-300">
+															{sug.triage_category}
+														</span>
+													{/if}
+													{#if sug.account_label}
+														<span class="max-w-36 truncate rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-600 dark:bg-stone-800 dark:text-stone-400">
+															{sug.account_label}
+														</span>
+													{/if}
+												</div>
+											</div>
+											<div class="flex shrink-0 items-center gap-1">
+												<button
+													type="button"
+													disabled={isBusy}
+													onclick={() => saveGmailSuggestion(sug)}
+													title="Save this email to Krakari Vault"
+													class="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50"
+												>
+													<Check class="h-2.5 w-2.5" />
+													<span>Save</span>
+												</button>
+												<button
+													type="button"
+													disabled={isBusy}
+													onclick={() => dismissGmailSuggestion(sug)}
+													title="Dismiss suggestion"
+													aria-label={`Dismiss ${sug.subject}`}
+													class="inline-flex items-center justify-center rounded-full border border-stone-200 p-1 text-stone-500 transition hover:bg-stone-100 hover:text-stone-800 disabled:opacity-50 dark:border-stone-700 dark:text-stone-400 dark:hover:bg-stone-800"
+												>
+													<X class="h-2.5 w-2.5" />
+												</button>
+											</div>
+										</div>
+									{/each}
+								</div>
+							</div>
+						{/if}
 					</div>
 				{:else if !hasBriefingItems}
 					<div

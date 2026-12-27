@@ -26,6 +26,7 @@ from app.services.connectors import (
 )
 from app.services.gmail_sync import (
     approve_gmail_suggestion,
+    dismiss_all_pending_gmail_suggestions,
     dismiss_gmail_suggestion,
     list_pending_gmail_suggestions,
     sync_gmail_for_connector,
@@ -116,10 +117,20 @@ def api_read_google_email(
 
 @router.get("/google/suggestions")
 def api_list_google_suggestions(
-    limit: int = Query(default=12, ge=1, le=30),
+    limit: int = Query(default=25, ge=1, le=50),
     user: UserContext = Depends(get_user_context),
 ) -> list[dict[str, Any]]:
     return list_pending_gmail_suggestions(user.username, user_circles=user.circles, limit=limit)
+
+
+@router.post("/google/suggestions/dismiss-all")
+def api_dismiss_all_google_suggestions(
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    return dismiss_all_pending_gmail_suggestions(
+        username=user.username,
+        user_circles=user.circles,
+    )
 
 
 @router.post("/google/suggestions/{suggestion_id}/save")

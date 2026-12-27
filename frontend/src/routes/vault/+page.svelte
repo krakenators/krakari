@@ -7,36 +7,54 @@
 		Building2,
 		CalendarClock,
 		Car,
+		Check,
 		FileBadge,
 		FileText,
 		Home,
+		Inbox,
 		Layers,
 		Loader2,
+		Mail,
 		MapPin,
 		PawPrint,
+		RefreshCw,
 		Search,
 		Sparkles,
 		Star,
+		Trash2,
 		User,
-		Users
+		Users,
+		X
 	} from 'lucide-svelte';
 	import { api } from '$lib/api/client';
-	import type { DocumentSummary, EntityItem, EntityType, EventRecord } from '$lib/api/types';
+	import type {
+		CalendarEventBrief,
+		DocumentSummary,
+		EntityItem,
+		EntityType,
+		EventRecord,
+		GmailSyncSuggestion
+	} from '$lib/api/types';
+	import EmailReaderDrawer from '$lib/components/EmailReaderDrawer.svelte';
 	import { appState } from '$lib/stores/user.svelte';
 	import { formatShortDate } from '$lib/utils/markdown';
 
-	type VaultTab = 'contexts' | 'timeline' | 'library';
+	type VaultTab = 'contexts' | 'timeline' | 'library' | 'inbox';
 
 	let activeTab = $state<VaultTab>('contexts');
 	let searchQuery = $state('');
 	let showAllEntities = $state(false);
 	let events = $state<EventRecord[]>([]);
 	let docs = $state<DocumentSummary[]>([]);
+	let suggestions = $state<GmailSyncSuggestion[]>([]);
 	let loadingFeed = $state(false);
+	let busySuggestionId = $state<string | null>(null);
+	let inboxToast = $state<string | null>(null);
+	let activeEmailEvent = $state<CalendarEventBrief | null>(null);
 
 	$effect(() => {
 		const t = page.url.searchParams.get('tab');
-		if (t === 'timeline' || t === 'library' || t === 'contexts') {
+		if (t === 'timeline' || t === 'library' || t === 'contexts' || t === 'inbox') {
 			activeTab = t;
 		}
 		const docId = page.url.searchParams.get('doc');
@@ -44,6 +62,21 @@
 			appState.openSourceDrawer(docId);
 		}
 	});
+
+	function showInboxToast(msg: string) {
+		inboxToast = msg;
+		setTimeout(() => {
+			if (inboxToast === msg) inboxToast = null;
+		}, 3200);
+	}
+
+	async function loadSuggestions() {
+		try {
+			suggestions = await api.listGmailSuggestions(50);
+		} catch (err) {
+			console.error('Failed to load Gmail suggestions', err);
+		}
+	}
 
 	async function loadFeed() {
 		if (activeTab === 'contexts') return;
@@ -58,12 +91,82 @@
 					search: searchQuery.trim() || undefined,
 					limit: 60
 				});
+			} else if (activeTab === 'inbox') {
+				await loadSuggestions();
 			}
 		} catch (err) {
 			console.error('Vault load error', err);
 		} finally {
 			loadingFeed = false;
 		}
+	}
+
+	$effect(() => {
+		void appState.currentUser;
+		void appState.recordsVersion;
+		void loadSuggestions();
+	});
+
+	async function handleSaveSuggestion(sug: GmailSyncSuggestion) {
+		if (busySuggestionId) return;
+		busySuggestionId = sug.id;
+		try {
+			await api.saveGmailSuggestion(sug.id);
+			suggestions = suggestions.filter((s) => s.id !== sug.id);
+			appState.notifyRecordsChanged();
+			showInboxToast(`Saved "${sug.subject}" to Vault`);
+		} catch (err) {
+			showInboxToast(err instanceof Error ? err.message : 'Failed to save email');
+		} finally {
+			busySuggestionId = null;
+		}
+	}
+
+	async function handleDismissSuggestion(sug: GmailSyncSuggestion) {
+		if (busySuggestionId) return;
+		busySuggestionId = sug.id;
+		try {
+			await api.dismissGmailSuggestion(sug.id);
+			suggestions = suggestions.filter((s) => s.id !== sug.id);
+			showInboxToast('Dismissed suggested email');
+		} catch (err) {
+			showInboxToast(err instanceof Error ? err.message : 'Failed to dismiss');
+		} finally {
+			busySuggestionId = null;
+		}
+	}
+
+	async function handleDismissAll() {
+		if (busySuggestionId || suggestions.length === 0) return;
+		if (!confirm(`Dismiss all ${suggestions.length} pending Gmail suggestions?`)) return;
+		busySuggestionId = 'all';
+		try {
+			const res = await api.dismissAllGmailSuggestions();
+			suggestions = [];
+			showInboxToast(`Dismissed ${res.dismissed_count} suggestion${res.dismissed_count === 1 ? '' : 's'}`);
+		} catch (err) {
+			showInboxToast(err instanceof Error ? err.message : 'Failed to dismiss suggestions');
+		} finally {
+			busySuggestionId = null;
+		}
+	}
+
+	function previewSuggestion(sug: GmailSyncSuggestion) {
+		activeEmailEvent = {
+			title: sug.subject || '(No Subject)',
+			start: sug.message_date || '',
+			source: sug.account_label || sug.account_email || 'Gmail',
+			account_email: sug.account_email,
+			email_url: sug.external_url,
+			has_direct_email: true,
+			message_id: sug.message_id
+		};
+	}
+
+	function shortSender(from: string): string {
+		if (!from) return '';
+		const m = from.match(/^([^<]+)</);
+		return (m ? m[1] : from).replace(/^"|"$/g, '').trim();
 	}
 
 	$effect(() => {
@@ -132,6 +235,16 @@
 		);
 	});
 
+	let filteredSuggestions = $derived.by(() => {
+		const q = searchQuery.trim().toLowerCase();
+		if (!q) return suggestions;
+		return suggestions.filter((sug) =>
+			`${sug.subject} ${sug.sender} ${sug.snippet} ${sug.triage_category} ${sug.triage_reason} ${sug.account_label || ''}`
+				.toLowerCase()
+				.includes(q)
+		);
+	});
+
 	function topAttributes(ent: EntityItem): Array<[string, string]> {
 		const attrs = ent.attributes || {};
 		return Object.entries(attrs)
@@ -155,11 +268,11 @@
 				</p>
 			</div>
 
-			<div class="inline-flex rounded-full border border-stone-200 bg-stone-100/90 p-0.5 text-xs font-medium dark:border-stone-800 dark:bg-stone-900">
+			<div class="inline-flex flex-wrap rounded-2xl border border-stone-200 bg-stone-100/90 p-0.5 text-xs font-medium dark:border-stone-800 dark:bg-stone-900">
 				<button
 					type="button"
 					onclick={() => (activeTab = 'contexts')}
-					class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 transition {activeTab === 'contexts'
+					class="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 transition {activeTab === 'contexts'
 						? 'bg-white text-stone-950 shadow-2xs dark:bg-stone-800 dark:text-stone-100'
 						: 'text-stone-600 hover:text-stone-900 dark:text-stone-400'}"
 				>
@@ -169,7 +282,7 @@
 				<button
 					type="button"
 					onclick={() => (activeTab = 'timeline')}
-					class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 transition {activeTab === 'timeline'
+					class="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 transition {activeTab === 'timeline'
 						? 'bg-white text-stone-950 shadow-2xs dark:bg-stone-800 dark:text-stone-100'
 						: 'text-stone-600 hover:text-stone-900 dark:text-stone-400'}"
 				>
@@ -179,12 +292,27 @@
 				<button
 					type="button"
 					onclick={() => (activeTab = 'library')}
-					class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 transition {activeTab === 'library'
+					class="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 transition {activeTab === 'library'
 						? 'bg-white text-stone-950 shadow-2xs dark:bg-stone-800 dark:text-stone-100'
 						: 'text-stone-600 hover:text-stone-900 dark:text-stone-400'}"
 				>
 					<BookOpen class="h-3.5 w-3.5" />
 					<span>Documents</span>
+				</button>
+				<button
+					type="button"
+					onclick={() => (activeTab = 'inbox')}
+					class="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 transition {activeTab === 'inbox'
+						? 'bg-white text-stone-950 shadow-2xs dark:bg-stone-800 dark:text-stone-100'
+						: 'text-stone-600 hover:text-stone-900 dark:text-stone-400'}"
+				>
+					<Inbox class="h-3.5 w-3.5" />
+					<span>Inbox</span>
+					{#if suggestions.length > 0}
+						<span class="rounded-full bg-amber-500 px-1.5 py-0.2 text-[10px] font-semibold text-white">
+							{suggestions.length}
+						</span>
+					{/if}
 				</button>
 			</div>
 		</div>
@@ -200,7 +328,9 @@
 						? 'Jump to a person, pet, vehicle, or provider…'
 						: activeTab === 'timeline'
 							? 'Filter timeline events…'
-							: 'Search documents, PDFs & notes…'}
+							: activeTab === 'inbox'
+								? 'Filter suggested emails by sender, subject, or category…'
+								: 'Search documents, PDFs & notes…'}
 					class="w-full rounded-xl border border-stone-200/90 bg-white py-2 pr-3 pl-9 text-sm text-stone-900 outline-none focus:border-amber-500 dark:border-stone-800 dark:bg-[#1d1d1b] dark:text-stone-100"
 				/>
 			</div>
@@ -218,6 +348,27 @@
 				>
 					Manage
 				</a>
+			{:else if activeTab === 'inbox'}
+				<button
+					type="button"
+					disabled={loadingFeed}
+					onclick={() => loadFeed()}
+					class="inline-flex items-center gap-1 rounded-xl border border-stone-200 bg-white px-3 py-2 text-xs font-medium text-stone-700 transition hover:bg-stone-100 disabled:opacity-50 dark:border-stone-800 dark:bg-[#1d1d1b] dark:text-stone-300 dark:hover:bg-stone-800"
+				>
+					<RefreshCw class="h-3.5 w-3.5 {loadingFeed ? 'animate-spin' : ''}" />
+					<span>Refresh</span>
+				</button>
+				{#if suggestions.length > 0}
+					<button
+						type="button"
+						disabled={Boolean(busySuggestionId)}
+						onclick={handleDismissAll}
+						class="inline-flex items-center gap-1 rounded-xl border border-red-200 bg-white px-3 py-2 text-xs font-medium text-red-700 transition hover:bg-red-50 disabled:opacity-50 dark:border-red-900/50 dark:bg-[#1d1d1b] dark:text-red-400 dark:hover:bg-red-950/30"
+					>
+						<Trash2 class="h-3.5 w-3.5" />
+						<span>Dismiss All</span>
+					</button>
+				{/if}
 			{/if}
 		</div>
 
@@ -383,6 +534,110 @@
 					{/each}
 				</div>
 			{/if}
+
+		<!-- TAB 4: INBOX REVIEW QUEUE -->
+		{:else if activeTab === 'inbox'}
+			{#if inboxToast}
+				<div class="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-200">
+					{inboxToast}
+				</div>
+			{/if}
+
+			{#if loadingFeed}
+				<div class="flex items-center justify-center py-12 text-sm text-stone-500">
+					<Loader2 class="mr-2 h-4 w-4 animate-spin text-amber-600" />
+					Loading suggested emails…
+				</div>
+			{:else if filteredSuggestions.length === 0}
+				<div class="rounded-2xl border border-dashed border-stone-300 p-8 text-center dark:border-stone-700">
+					<Mail class="mx-auto h-7 w-7 text-stone-400" />
+					<p class="mt-2 text-sm font-medium text-stone-800 dark:text-stone-200">
+						{suggestions.length === 0 ? 'Inbox review queue is all caught up' : 'No suggested emails match your filter'}
+					</p>
+					<p class="mt-1 text-xs text-stone-500 dark:text-stone-400">
+						Unlabeled emails flagged as household-relevant in <span class="font-medium">Label + 1-Tap Review</span> mode appear here before saving to Vault. Manage Gmail sync policies in <a href="/settings" class="text-amber-700 hover:underline dark:text-amber-400">Settings</a> or <a href="/admin" class="text-amber-700 hover:underline dark:text-amber-400">Admin</a>.
+					</p>
+				</div>
+			{:else}
+				<div class="space-y-2.5">
+					{#each filteredSuggestions as sug (sug.id)}
+						{@const isBusy = busySuggestionId === sug.id || busySuggestionId === 'all'}
+						<div class="flex flex-wrap items-start justify-between gap-3 rounded-2xl border border-stone-200/90 bg-white p-4 shadow-2xs dark:border-stone-800 dark:bg-[#1d1d1b]">
+							<div class="min-w-0 flex-1 space-y-1">
+								<div class="flex flex-wrap items-center gap-1.5 text-[11px] text-stone-500 dark:text-stone-400">
+									{#if sug.triage_category && sug.triage_category !== 'other'}
+										<span class="rounded-full bg-amber-100/90 px-2 py-0.5 text-[10px] font-semibold capitalize text-amber-900 dark:bg-amber-500/20 dark:text-amber-300">
+											{sug.triage_category}
+										</span>
+									{/if}
+									{#if sug.account_label}
+										<span class="rounded-full bg-stone-100 px-2 py-0.5 text-[10px] text-stone-600 dark:bg-stone-800 dark:text-stone-300">
+											{sug.account_label}
+										</span>
+									{/if}
+									<span class="capitalize text-stone-400">· {sug.visibility}</span>
+									{#if sug.message_date}
+										<span class="truncate text-stone-400">· {sug.message_date}</span>
+									{/if}
+								</div>
+								<button
+									type="button"
+									onclick={() => previewSuggestion(sug)}
+									class="block max-w-full truncate text-left text-sm font-semibold text-stone-900 transition hover:text-amber-700 hover:underline dark:text-stone-100 dark:hover:text-amber-300"
+								>
+									{sug.subject}
+								</button>
+								<p class="text-xs text-stone-600 dark:text-stone-300">
+									<span class="font-medium text-stone-500 dark:text-stone-400">From:</span> {shortSender(sug.sender)}
+									{#if sug.triage_reason}
+										<span class="text-stone-400"> · {sug.triage_reason}</span>
+									{/if}
+								</p>
+								{#if sug.snippet}
+									<p class="line-clamp-2 text-xs text-stone-500 dark:text-stone-400">
+										{sug.snippet}
+									</p>
+								{/if}
+							</div>
+							<div class="flex shrink-0 items-center gap-1.5">
+								<button
+									type="button"
+									onclick={() => previewSuggestion(sug)}
+									class="inline-flex items-center gap-1 rounded-xl border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 transition hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:bg-stone-800"
+								>
+									<Mail class="h-3.5 w-3.5" />
+									<span>Preview</span>
+								</button>
+								<button
+									type="button"
+									disabled={isBusy}
+									onclick={() => handleSaveSuggestion(sug)}
+									class="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50"
+								>
+									{#if isBusy}
+										<Loader2 class="h-3.5 w-3.5 animate-spin" />
+									{:else}
+										<Check class="h-3.5 w-3.5" />
+									{/if}
+									<span>Save</span>
+								</button>
+								<button
+									type="button"
+									disabled={isBusy}
+									onclick={() => handleDismissSuggestion(sug)}
+									title="Dismiss suggestion"
+									aria-label={`Dismiss ${sug.subject}`}
+									class="inline-flex items-center justify-center rounded-xl border border-stone-200 p-1.5 text-stone-500 transition hover:bg-stone-100 hover:text-stone-800 disabled:opacity-50 dark:border-stone-700 dark:text-stone-400 dark:hover:bg-stone-800"
+								>
+									<X class="h-3.5 w-3.5" />
+								</button>
+							</div>
+						</div>
+					{/each}
+				</div>
+			{/if}
 		{/if}
 	</div>
 </div>
+
+<EmailReaderDrawer event={activeEmailEvent} onClose={() => (activeEmailEvent = null)} />

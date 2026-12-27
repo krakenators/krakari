@@ -1048,7 +1048,7 @@ export const api = {
 		);
 	},
 
-	listGmailSuggestions(limit = 12): Promise<GmailSyncSuggestion[]> {
+	listGmailSuggestions(limit = 25): Promise<GmailSyncSuggestion[]> {
 		return apiFetch<GmailSyncSuggestion[]>(`/api/connectors/google/suggestions?limit=${limit}`);
 	},
 
@@ -1062,6 +1062,12 @@ export const api = {
 
 	dismissGmailSuggestion(suggestionId: string): Promise<{ ok: boolean; dismissed?: boolean }> {
 		return apiFetch(`/api/connectors/google/suggestions/${encodeURIComponent(suggestionId)}/dismiss`, {
+			method: 'POST'
+		});
+	},
+
+	dismissAllGmailSuggestions(): Promise<{ ok: boolean; dismissed_count: number }> {
+		return apiFetch('/api/connectors/google/suggestions/dismiss-all', {
 			method: 'POST'
 		});
 	},

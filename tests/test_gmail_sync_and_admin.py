@@ -649,6 +649,7 @@ def test_gmail_sync_two_lane_review_and_manual_label_added():
 
 def test_gmail_suggestion_routes_delegate_with_user_circles():
     from app.routers.connectors import (
+        api_dismiss_all_google_suggestions,
         api_dismiss_google_suggestion,
         api_list_google_suggestions,
         api_save_google_suggestion,
@@ -662,6 +663,10 @@ def test_gmail_suggestion_routes_delegate_with_user_circles():
     with patch("app.routers.connectors.approve_gmail_suggestion", return_value={"ok": True, "document_id": "d1"}) as mock_save:
         assert api_save_google_suggestion("s1", user=user) == {"ok": True, "document_id": "d1"}
         mock_save.assert_called_once_with("s1", username="Anusha", user_circles=["household", "parents"])
+
+    with patch("app.routers.connectors.dismiss_all_pending_gmail_suggestions", return_value={"ok": True, "dismissed_count": 3}) as mock_all:
+        assert api_dismiss_all_google_suggestions(user=user) == {"ok": True, "dismissed_count": 3}
+        mock_all.assert_called_once_with(username="Anusha", user_circles=["household", "parents"])
 
     with patch("app.routers.connectors.dismiss_gmail_suggestion", side_effect=ValueError("Gmail suggestion not found.")):
         with pytest.raises(HTTPException) as exc:
