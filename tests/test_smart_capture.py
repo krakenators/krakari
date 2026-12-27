@@ -261,3 +261,130 @@ def test_retry_failed_document_preserves_smart_capture_job_type():
     assert inserted_jobs[0][1] == "smart_capture"
 
 
+def test_resolve_domain_visibility_enforces_domain_access_policies():
+    from app.services.household import DEFAULT_DOMAIN_POLICIES, resolve_domain_visibility
+
+    with patch(
+        "app.services.household.get_household_config",
+        return_value={"domain_policies": DEFAULT_DOMAIN_POLICIES},
+    ):
+        # Private records are never broadened
+        assert resolve_domain_visibility("kitchen", "private") == "private"
+        assert resolve_domain_visibility("finance", "private") == "private"
+        # Finance clamps a household-scoped shared inbox capture down to 'parents'
+        assert resolve_domain_visibility("finance", "household") == "parents"
+        assert resolve_domain_visibility("finance", "parents") == "parents"
+        # Kitchen deals inherits kitchen policy
+        assert resolve_domain_visibility("kitchen_deals", "household") == "household"
+
+
+def test_route_headless_capture_routes_circular_deals_recipes_and_clamps_domain_policy(tmp_path: Path):
+    from app.services.input_classifier import ClassificationResult
+    from app.services.smart_capture import route_headless_capture
+
+    # 1. Store circular email -> routes to kitchen_deals (auto-expiring + match alerts) without ingesting into household
+    circular_pdf = tmp_path / "safeway-weekly-ad.pdf"
+    circular_pdf.write_bytes(b"%PDF-1.4 fake weekly circular")
+    fake_circular = {
+        "store": "Safeway",
+        "imported_count": 9,
+        "valid_until": "2027-01-03",
+        "matches": [{"item_name": "Strawberries", "sale_price": "$2.99", "matched_reasons": ["On Groceries"]}],
+    }
+    mock_note = MagicMock()
+    mock_file = MagicMock()
+    with (
+        patch("app.services.kitchen_deals.ingest_circular_deals", return_value=fake_circular) as mock_deals,
+        patch("app.services.smart_capture._record_headless_deals_receipt", return_value="receipt-doc-1"),
+    ):
+        res_deals = route_headless_capture(
+            owner_user="Brett",
+            visibility="household",
+            user_circles=["household", "parents"],
+            title="Email: Safeway Weekly Ad — Dec 27",
+            text="Check out this week's Safeway weekly ad grocery deals!",
+            attachments=[
+                {
+                    "file_path": circular_pdf,
+                    "filename": "safeway-weekly-ad.pdf",
+                    "content_type": "application/pdf",
+                }
+            ],
+            external_source="gmail",
+            external_id="gmail:m_circ",
+            note_ingester=mock_note,
+            file_ingester=mock_file,
+        )
+
+    assert res_deals["ok"] is True
+    assert res_deals["domain"] == "kitchen_deals"
+    assert res_deals["deals_imported"] == 9
+    assert res_deals["document_id"] == "receipt-doc-1"
+    assert mock_deals.called
+    assert mock_deals.call_args.kwargs["notify_matches"] is True
+    assert not mock_note.called
+    assert not mock_file.called
+    assert not circular_pdf.exists()  # temp file cleaned up
+
+    # 2. Recipe email text -> routes into isolated `kitchen` Recipes Vault with category='recipe'
+    recipe_calls = []
+
+    def capture_note(req):
+        recipe_calls.append(req)
+        return MagicMock(document_id="recipe-doc-1")
+
+    with patch(
+        "app.services.smart_capture.classify_capture_input",
+        return_value=ClassificationResult(domain="kitchen", confidence=0.92, method="llm", reason="Recipe email"),
+    ):
+        res_recipe = route_headless_capture(
+            owner_user="Brett",
+            visibility="household",
+            title="Email: Mom's Chili Recipe",
+            text="Ingredients: 2 lbs ground beef, 2 cans kidney beans, 1 can crushed tomatoes, chili powder... Directions: brown beef...",
+            external_source="gmail",
+            external_id="gmail:m_rec",
+            note_ingester=capture_note,
+        )
+
+    assert res_recipe["domain"] == "kitchen"
+    assert recipe_calls[0].domain == "kitchen"
+    assert recipe_calls[0].category == "recipe"
+
+    # 3. Future `finance` intent arriving on household inbox -> automatically clamped to `parents`
+    fin_calls = []
+
+    def capture_fin(req):
+        fin_calls.append(req)
+        return MagicMock(document_id="fin-doc-1")
+
+    with (
+        patch(
+            "app.services.smart_capture.classify_capture_input",
+            return_value=ClassificationResult(domain="finance", confidence=0.95, method="llm", reason="Bank statement"),
+        ),
+        patch(
+            "app.services.household.get_household_config",
+            return_value={
+                "domain_policies": {
+                    "finance": {"default_visibility": "parents", "allowed_circles": ["parents"]},
+                }
+            },
+        ),
+    ):
+        res_fin = route_headless_capture(
+            owner_user="Brett",
+            visibility="household",
+            title="Email: Monthly Brokerage Statement",
+            text="Your monthly portfolio statement is ready for review with full balances and allocations...",
+            external_source="gmail",
+            external_id="gmail:m_fin",
+            note_ingester=capture_fin,
+        )
+
+    assert res_fin["domain"] == "finance"
+    assert res_fin["visibility"] == "parents"
+    assert fin_calls[0].domain == "finance"
+    assert fin_calls[0].visibility == "parents"
+
+

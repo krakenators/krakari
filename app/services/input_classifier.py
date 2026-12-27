@@ -100,6 +100,7 @@ def classify_capture_input(
     caption: str | None = None,
     text: str | None = None,
     attachments: list[dict[str, Any]] | None = None,
+    allow_text_classification: bool = False,
 ) -> ClassificationResult:
     """Classify an incoming capture into a target workspace domain."""
     norm_domain = (explicit_domain or "").strip().lower()
@@ -142,9 +143,10 @@ def classify_capture_input(
             reason="Sensitive/private upload kept directly in household vault",
         )
 
-    # Only spend an LLM classification call when there are file attachments (photos/PDFs)
-    # where the user didn't pick an explicit Destination — plain text notes stay fast.
-    if not att_list:
+    # Only spend an LLM classification call when there are file attachments (photos/PDFs),
+    # OR when `allow_text_classification=True` (headless pipes like Gmail sync) with substantial text.
+    body_text = (text or "").strip()
+    if not att_list and not (allow_text_classification and len(body_text) >= 80):
         return ClassificationResult(domain="household", confidence=1.0, method="fallback", reason="Plain note")
 
     cfg = get_effective_ai_config()
@@ -166,7 +168,7 @@ def classify_capture_input(
     preview_images: list[tuple[str, str]] = []
     snippet_parts: list[str] = []
     if combined_meta.strip():
-        snippet_parts.append(f"User text / filenames: {combined_meta.strip()[:600]}")
+        snippet_parts.append(f"User text / filenames: {combined_meta.strip()[:1400]}")
 
     for att in att_list[:2]:
         fp_raw = att.get("file_path")
@@ -203,7 +205,7 @@ def classify_capture_input(
             except Exception:
                 pass
 
-    if not preview_images and len(snippet_parts) <= 1:
+    if not preview_images and len(snippet_parts) <= 1 and not (allow_text_classification and len(body_text) >= 80):
         return ClassificationResult(domain="household", confidence=0.5, method="fallback", reason="No previewable content")
 
     try:

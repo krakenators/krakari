@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import tempfile
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -19,10 +20,10 @@ from uuid import UUID, uuid4
 
 from app.config import get_settings
 from app.db import get_conn
-from app.schemas import IngestResponse
-from app.services.household import normalize_circle
-from app.services.ingest import enqueue_ingest_job, ingest_file_from_path, update_document_progress
-from app.services.input_classifier import classify_capture_input
+from app.schemas import IngestResponse, NoteIngestRequest
+from app.services.household import normalize_circle, resolve_domain_visibility
+from app.services.ingest import enqueue_ingest_job, ingest_file_from_path, ingest_note, update_document_progress
+from app.services.input_classifier import ClassificationResult, classify_capture_input
 from app.storage import get_storage
 
 logger = logging.getLogger(__name__)
@@ -300,6 +301,8 @@ def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
         if classification.domain == "kitchen_deals":
             from app.services.kitchen_deals import ingest_circular_deals
 
+            deals_vis = resolve_domain_visibility("kitchen_deals", visibility)
+
             update_document_progress(
                 tracking_doc_id,
                 "extracting",
@@ -333,7 +336,7 @@ def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
             circular_res = ingest_circular_deals(
                 files=upload_tuples or None,
                 raw_text="\n".join(p for p in (caption, clean_text) if p) or None,
-                visibility=visibility,
+                visibility=deals_vis,
                 current_user=owner_user,
                 user_circles=user_circles,
                 notify_matches=True,
@@ -417,8 +420,10 @@ def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
                 status="processed",
             )
 
-        # Route 2: Kitchen Recipe (`kitchen`) or Standard Household Record (`household`)
-        target_domain = "kitchen" if classification.domain == "kitchen" else "household"
+        # Route 2: Kitchen Recipe (`kitchen`) or Standard Household / Future Domain Record
+        target_domain = classification.domain or "household"
+        resolved_vis = resolve_domain_visibility(target_domain, visibility)
+        effective_category = "recipe" if target_domain == "kitchen" and not category else category
         update_document_progress(
             tracking_doc_id,
             "extracting",
@@ -445,12 +450,12 @@ def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
                 size_bytes=att.get("size_bytes"),
                 title=title if len(local_attachments) == 1 else None,
                 caption=caption or clean_text or None,
-                category=category,
+                category=effective_category,
                 entities=entities,
                 doc_date=doc_date,
                 ingested_by=owner_user,
                 owner_user=owner_user,
-                visibility=visibility,
+                visibility=resolved_vis,
                 domain=target_domain,
                 cleanup_file=False,
                 user_circles=user_circles,
@@ -550,3 +555,247 @@ def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
     finally:
         for p in tmp_paths:
             p.unlink(missing_ok=True)
+
+
+def _record_headless_deals_receipt(
+    *,
+    title: str,
+    summary: str,
+    owner_user: str,
+    visibility: str,
+    external_source: str | None,
+    external_id: str | None,
+    external_url: str | None,
+    metadata: dict[str, Any],
+) -> str | None:
+    """Persist a lightweight processed `domain='kitchen_deals'` tracking row for idempotency."""
+    if not external_id:
+        return None
+    try:
+        content_hash = hashlib.sha256(f"{external_source or 'pipe'}:{external_id}".encode("utf-8")).hexdigest()
+        with get_conn() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO documents (
+                    source_type, title, summary, raw_text, content_hash,
+                    ingested_by, category, visibility, domain, owner_user,
+                    external_source, external_id, external_url, metadata,
+                    status, progress_stage
+                )
+                VALUES (
+                    'note', %s, %s, %s, %s,
+                    %s, 'kitchen_deals', %s, 'kitchen_deals', %s,
+                    %s, %s, %s, %s::jsonb,
+                    'processed', 'done'
+                )
+                ON CONFLICT DO NOTHING
+                RETURNING id
+                """,
+                (
+                    title[:180],
+                    summary[:300],
+                    summary[:500],
+                    content_hash,
+                    owner_user,
+                    visibility,
+                    owner_user,
+                    external_source,
+                    external_id,
+                    external_url,
+                    json.dumps(metadata),
+                ),
+            ).fetchone()
+            conn.commit()
+            return str(row["id"]) if row else None
+    except Exception:
+        logger.debug("Could not persist kitchen_deals receipt row for %s", external_id, exc_info=True)
+        return None
+
+
+def route_headless_capture(
+    *,
+    owner_user: str,
+    visibility: str = "household",
+    user_circles: list[str] | None = None,
+    explicit_domain: str | None = None,
+    category: str | None = None,
+    title: str | None = None,
+    caption: str | None = None,
+    text: str | None = None,
+    tags: list[str] | None = None,
+    attachments: list[dict[str, Any]] | None = None,
+    external_source: str | None = None,
+    external_id: str | None = None,
+    external_url: str | None = None,
+    priority: int = 2,
+    allow_text_classification: bool = True,
+    notify_deal_matches: bool = True,
+    note_ingester: Callable[..., Any] | None = None,
+    file_ingester: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Shared headless Smart-Capture Router for non-chat pipes (Gmail sync, Drive, Share Sheet).
+
+    Classifies incoming content + attachments via `classify_capture_input()`, enforces configured
+    Domain Access Policies (`resolve_domain_visibility()`), and dispatches to the right workspace
+    (`kitchen_deals`, `kitchen` Recipes, `household`, or future `health`/`finance` domains)
+    without creating chat threads in the sidebar.
+    """
+    att_list = list(attachments or [])
+    clean_text = (text or "").strip()
+    run_note = note_ingester or ingest_note
+    run_file = file_ingester or ingest_file_from_path
+
+    classification: ClassificationResult = classify_capture_input(
+        explicit_domain=explicit_domain,
+        category=category,
+        visibility=visibility,
+        title=title,
+        caption=caption,
+        text=clean_text,
+        attachments=att_list,
+        allow_text_classification=allow_text_classification,
+    )
+    target_domain = classification.domain or "household"
+    resolved_vis = resolve_domain_visibility(target_domain, visibility)
+
+    # Route 1: Store Circular / Weekly Deals -> isolated `kitchen_deals` (auto-expiring + list alerts)
+    if target_domain == "kitchen_deals":
+        from app.services.kitchen_deals import ingest_circular_deals
+
+        upload_tuples: list[tuple[str, bytes, str]] = []
+        try:
+            for att in att_list[:6]:
+                fp = Path(att["file_path"])
+                if fp.is_file():
+                    upload_tuples.append(
+                        (
+                            str(att.get("filename") or fp.name),
+                            fp.read_bytes(),
+                            str(att.get("content_type") or "application/octet-stream"),
+                        )
+                    )
+            circular_res = ingest_circular_deals(
+                files=upload_tuples or None,
+                raw_text="\n\n".join(p for p in (caption, clean_text) if p) or None,
+                visibility=resolved_vis,
+                current_user=owner_user,
+                user_circles=user_circles,
+                notify_matches=notify_deal_matches,
+            )
+        finally:
+            for att in att_list:
+                fp_raw = att.get("file_path")
+                if fp_raw:
+                    try:
+                        Path(fp_raw).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        store_name = str(circular_res.get("store") or "Store")
+        deal_count = int(circular_res.get("imported_count") or 0)
+        valid_until = str(circular_res.get("valid_until") or "")
+        matches = list(circular_res.get("matches") or [])
+        summary = f"Extracted {deal_count} deals from {store_name}" + (f" (valid until {valid_until})" if valid_until else "")
+        receipt_id = _record_headless_deals_receipt(
+            title=f"{store_name} Circular ({deal_count} deals)",
+            summary=summary,
+            owner_user=owner_user,
+            visibility=resolved_vis,
+            external_source=external_source,
+            external_id=external_id,
+            external_url=external_url,
+            metadata={
+                "store": store_name,
+                "imported_count": deal_count,
+                "valid_until": valid_until,
+                "match_count": len(matches),
+                "classification_method": classification.method,
+            },
+        )
+        return {
+            "ok": True,
+            "domain": "kitchen_deals",
+            "visibility": resolved_vis,
+            "classification": classification,
+            "document_id": receipt_id,
+            "deals_imported": deal_count,
+            "store": store_name,
+            "match_count": len(matches),
+            "attachments_queued": len(upload_tuples),
+        }
+
+    # Route 2: Kitchen Recipe (`kitchen`) or Standard Household / Future Domain (`household`, `health`, `finance`, ...)
+    effective_category = "recipe" if target_domain == "kitchen" and not category else category
+    doc_id: str | None = None
+    parent_uuid: UUID | None = None
+
+    if clean_text:
+        res = run_note(
+            NoteIngestRequest(
+                title=title,
+                text=clean_text,
+                category=effective_category,
+                tags=list(tags or []),
+                visibility=resolved_vis,  # type: ignore[arg-type]
+                domain=target_domain,  # type: ignore[arg-type]
+                owner_user=owner_user,
+                external_source=external_source,
+                external_id=external_id,
+                external_url=external_url,
+            )
+        )
+        doc_id = str(getattr(res, "document_id", "") or "") or None
+        if doc_id:
+            try:
+                parent_uuid = UUID(doc_id)
+            except ValueError:
+                parent_uuid = None
+
+    attachments_queued = 0
+    for att_idx, att in enumerate(att_list):
+        fp = Path(att["file_path"])
+        filename = str(att.get("filename") or fp.name)[:180]
+        mime = str(att.get("content_type") or "application/octet-stream").lower()
+        size_bytes = int(att.get("size_bytes") or (fp.stat().st_size if fp.is_file() else 0))
+        att_title = str(att.get("title") or (f"{filename} — {title[:80]}" if title else filename))
+        att_caption = str(att.get("caption") or caption or "") or None
+        att_ext_id = f"{external_id}:att:{att_idx}" if external_id else None
+        try:
+            f_res = run_file(
+                file_path=fp,
+                filename=filename,
+                content_type=mime,
+                size_bytes=size_bytes,
+                ingested_by=owner_user,
+                title=att_title,
+                caption=att_caption,
+                category=effective_category,
+                visibility=resolved_vis,
+                domain=target_domain,
+                owner_user=owner_user,
+                external_source=external_source,
+                external_id=att_ext_id,
+                external_url=external_url,
+                parent_document_id=parent_uuid,
+                priority=priority,
+                cleanup_file=True,
+                user_circles=user_circles,
+            )
+            attachments_queued += 1
+            if not doc_id:
+                doc_id = str(getattr(f_res, "document_id", "") or "") or None
+        except Exception:
+            logger.warning("Failed to ingest attachment %s for %s", filename, external_id or title, exc_info=True)
+            try:
+                fp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return {
+        "ok": True,
+        "domain": target_domain,
+        "visibility": resolved_vis,
+        "classification": classification,
+        "document_id": doc_id,
+        "attachments_queued": attachments_queued,
+    }

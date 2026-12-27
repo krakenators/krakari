@@ -52,8 +52,9 @@ from app.services.google_connector import (
     _extract_gmail_parts,
     build_gmail_message_url,
 )
-from app.services.household import shared_circles_for_sql
+from app.services.household import resolve_user_circles, shared_circles_for_sql
 from app.services.ingest import ingest_file_from_path, ingest_note
+from app.services.smart_capture import route_headless_capture
 
 logger = logging.getLogger(__name__)
 
@@ -376,8 +377,9 @@ def _ingest_gmail_full_message(
     visibility: str,
     tags: list[str] | None = None,
     sync_attachments: bool = True,
+    user_circles: list[str] | None = None,
 ) -> tuple[bool, str | None, str]:
-    """Fetch full Gmail message (+ real PDF/image attachments) and ingest into Vault."""
+    """Fetch full Gmail message (+ real PDF/image attachments) and route through Smart Capture."""
     msg_resp = httpx.get(
         f"{GOOGLE_GMAIL_API}/users/me/messages/{mid}",
         headers=headers,
@@ -409,27 +411,9 @@ def _ingest_gmail_full_message(
         att_names = ", ".join(str(p.get("filename") or "attachment") for p in kept_attachments)
         att_note = f"\nAttachments: {att_names}"
     note_text = f"Email from {sender}\nSubject: {subject}\nDate: {msg_date}{att_note}\n\n{body_text or '(See attached file)'}"
-    res = ingest_note(
-        NoteIngestRequest(
-            title=f"Email: {subject[:120]}",
-            text=note_text,
-            tags=list(tags or []),
-            visibility=visibility,  # type: ignore[arg-type]
-            owner_user=username,
-            external_source="gmail",
-            external_id=ext_id,
-            external_url=gmail_url,
-        )
-    )
-    doc_id = str(getattr(res, "document_id", "") or "")
-    parent_uuid: UUID | None = None
-    if doc_id:
-        try:
-            parent_uuid = UUID(doc_id)
-        except ValueError:
-            parent_uuid = None
 
-    # Download & queue kept PDF/image/text attachments linked to the parent email document
+    # Download kept attachments to temp files so the unified Smart-Capture classifier can inspect them
+    staged_attachments: list[dict[str, Any]] = []
     for att_idx, part in enumerate(kept_attachments):
         filename = Path(str(part.get("filename") or f"attachment-{att_idx + 1}")).name[:180]
         mime = str(part.get("mimeType") or "application/octet-stream").lower()
@@ -441,37 +425,60 @@ def _ingest_gmail_full_message(
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(raw_bytes)
                 tmp_path = Path(tmp.name)
-            ingest_file_from_path(
-                file_path=tmp_path,
-                filename=filename,
-                content_type=mime,
-                size_bytes=len(raw_bytes),
-                ingested_by=username,
-                title=f"{filename} — {subject[:80]}",
-                caption=f"Attachment from email '{subject[:120]}' sent by {sender} on {msg_date}",
-                visibility=visibility,
-                owner_user=username,
-                external_source="gmail",
-                external_id=f"{ext_id}:att:{att_idx}",
-                external_url=gmail_url,
-                parent_document_id=parent_uuid,
-                priority=2,
-                cleanup_file=True,
+            staged_attachments.append(
+                {
+                    "file_path": tmp_path,
+                    "filename": filename,
+                    "content_type": mime,
+                    "size_bytes": len(raw_bytes),
+                    "title": f"{filename} — {subject[:80]}",
+                    "caption": f"Attachment from email '{subject[:120]}' sent by {sender} on {msg_date}",
+                }
             )
         except Exception:
-            logger.warning("Failed to ingest Gmail attachment %s for message %s", filename, mid, exc_info=True)
+            logger.warning("Failed to download Gmail attachment %s for message %s", filename, mid, exc_info=True)
+
+    resolved_circles = user_circles
+    if resolved_circles is None:
+        try:
+            resolved_circles, _ = resolve_user_circles(username)
+        except Exception:
+            resolved_circles = ["household"]
+
+    routed = route_headless_capture(
+        owner_user=username,
+        visibility=visibility,
+        user_circles=resolved_circles,
+        title=f"Email: {subject[:120]}",
+        caption=f"Email '{subject[:120]}' from {sender}",
+        text=note_text,
+        tags=list(tags or []),
+        attachments=staged_attachments,
+        external_source="gmail",
+        external_id=ext_id,
+        external_url=gmail_url,
+        priority=2,
+        allow_text_classification=True,
+        notify_deal_matches=True,
+        note_ingester=ingest_note,
+        file_ingester=ingest_file_from_path,
+    )
+    doc_id = str(routed.get("document_id") or "")
+    routed_domain = str(routed.get("domain") or "household")
+    routed_vis = str(routed.get("visibility") or visibility)
 
     _emit_domain_event(
         event_type="capture.received",
         aggregate_type="document",
         aggregate_id=doc_id,
         owner_user=username,
-        visibility=visibility,
+        visibility=routed_vis,
         payload={
             "source": "gmail",
+            "domain": routed_domain,
             "external_id": ext_id,
             "subject": subject[:120],
-            "attachments": len(kept_attachments),
+            "attachments": len(staged_attachments),
         },
     )
     return True, doc_id, ""
@@ -1015,6 +1022,7 @@ def approve_gmail_suggestion(
         visibility=str(sug["visibility"] or "private"),
         tags=tags,
         sync_attachments=bool(cfg.get("sync_attachments", True)),
+        user_circles=user_circles,
     )
     if not ok:
         raise ValueError(f"Could not save email from Gmail ({fail_reason or 'unavailable'}).")
