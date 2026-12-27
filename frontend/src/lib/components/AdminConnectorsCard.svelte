@@ -20,6 +20,7 @@
 		scope: string;
 		label: string;
 		sync_enabled: boolean;
+		sync_mode: 'label_and_review' | 'label_and_auto' | 'label_only';
 		gmail_label: string;
 		gmail_query: string;
 		default_visibility: string;
@@ -44,6 +45,9 @@
 		sync_cursor?: {
 			history_id?: string;
 			last_synced_at?: string;
+			last_ingested_count?: number;
+			last_suggested_count?: number;
+			last_skipped_count?: number;
 			daily_ingest_count?: number;
 			last_error?: string | null;
 		};
@@ -75,6 +79,12 @@
 		}, 4500);
 	}
 
+	function fmtSyncMode(mode?: unknown): string {
+		if (mode === 'label_and_auto') return 'Label + Auto-Triage';
+		if (mode === 'label_only') return 'Label Only';
+		return 'Label + 1-Tap Review';
+	}
+
 	function fmtTime(iso?: string | null): string {
 		if (!iso) return 'Never';
 		try {
@@ -94,10 +104,14 @@
 			for (const r of data) {
 				if (!r.id || r.scope === 'personal') continue;
 				const cfg = (r.config || {}) as Record<string, unknown>;
+				const rawMode = String(cfg.sync_mode ?? 'label_and_review');
+				const mode: ConnectorPolicy['sync_mode'] =
+					rawMode === 'label_and_auto' || rawMode === 'label_only' ? rawMode : 'label_and_review';
 				nextDrafts[r.id] = {
 					scope: r.scope || 'household',
 					label: r.label || '',
 					sync_enabled: Boolean(cfg.sync_enabled),
+					sync_mode: mode,
 					gmail_label: String(cfg.gmail_label ?? 'Krakari'),
 					gmail_query: String(cfg.gmail_query ?? ''),
 					default_visibility: String(cfg.default_visibility ?? r.scope ?? 'household'),
@@ -146,6 +160,7 @@
 				scope: draft.scope,
 				label: draft.label,
 				sync_enabled: draft.sync_enabled,
+				sync_mode: draft.sync_mode,
 				gmail_label: draft.gmail_label,
 				gmail_query: draft.gmail_query,
 				default_visibility: draft.default_visibility,
@@ -173,8 +188,13 @@
 			if (res.ok) {
 				if (res.initialized) {
 					flash(res.message || 'Initialized shared Gmail sync cursor');
+				} else if (res.skipped === 'label_not_found') {
+					errorMsg = res.message || 'Configured Gmail label was not found.';
 				} else {
-					flash(`Synced ${row.account_email || 'shared inbox'}: ${res.ingested ?? 0} ingested, ${res.skipped ?? 0} skipped`);
+					const parts = [`${res.ingested ?? 0} saved`];
+					if (res.suggested) parts.push(`${res.suggested} for review`);
+					parts.push(`${res.skipped ?? 0} filtered`);
+					flash(`Synced ${row.account_email || 'shared inbox'}: ${parts.join(', ')}`);
 				}
 				await loadAll();
 			} else {
@@ -350,6 +370,10 @@
 										<span class="rounded-full bg-stone-200/80 px-2 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-stone-800 dark:text-stone-400">
 											Auto-sync off
 										</span>
+									{:else if row.connected}
+										<span class="rounded-full bg-amber-100/90 px-2 py-0.5 text-[10px] font-medium text-amber-900 dark:bg-amber-500/20 dark:text-amber-300">
+											{fmtSyncMode(row.config?.sync_mode)}
+										</span>
 									{/if}
 								</div>
 								<p class="text-[11px] text-stone-500 dark:text-stone-400">
@@ -413,6 +437,17 @@
 									<input type="checkbox" bind:checked={draft.sync_enabled} class="rounded border-stone-300 text-amber-600" />
 									<span>Enable automated read-only Gmail sync (incremental History ID + PII Shield)</span>
 								</label>
+								<label class="block space-y-1 sm:col-span-2">
+									<span class="text-[11px] font-medium text-stone-600 dark:text-stone-400">Sync Mode</span>
+									<select
+										bind:value={draft.sync_mode}
+										class="w-full rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs dark:border-stone-700 dark:bg-stone-950 dark:text-stone-100"
+									>
+										<option value="label_and_review">Label + 1-Tap Review (Recommended) — labeled auto-saves; unlabeled relevant emails ask first</option>
+										<option value="label_and_auto">Label + Auto-Ingest Relevant — labeled + high-signal unlabeled inbox emails auto-save</option>
+										<option value="label_only">Label Only (Strictest) — only emails with your Gmail label</option>
+									</select>
+								</label>
 								<label class="block space-y-1">
 									<span class="text-[11px] font-medium text-stone-600 dark:text-stone-400">Account Label</span>
 									<input
@@ -435,7 +470,7 @@
 									</select>
 								</label>
 								<label class="block space-y-1">
-									<span class="text-[11px] font-medium text-stone-600 dark:text-stone-400">Opt-in Gmail Label</span>
+									<span class="text-[11px] font-medium text-stone-600 dark:text-stone-400">VIP Gmail Label (always auto-saves)</span>
 									<input
 										type="text"
 										bind:value={draft.gmail_label}

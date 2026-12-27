@@ -376,6 +376,9 @@ def build_callback_url(provider: str, request_base_url: str | None = None) -> st
     return f"{base}/api/connectors/{provider}/callback"
 
 
+VALID_GMAIL_SYNC_MODES: tuple[str, ...] = ("label_and_review", "label_and_auto", "label_only")
+
+
 def default_connector_config(provider: str, *, scope: str = "personal") -> dict[str, Any]:
     pid = provider.strip().lower()
     clean_scope = (scope or "personal").strip().lower()
@@ -383,6 +386,7 @@ def default_connector_config(provider: str, *, scope: str = "personal") -> dict[
     if pid == "google":
         return {
             "sync_enabled": False,
+            "sync_mode": "label_and_review",
             "gmail_label": "Krakari",
             "gmail_query": "",
             "default_visibility": default_vis,
@@ -571,6 +575,7 @@ def _apply_config_patch(
 ) -> dict[str, Any]:
     allowed_keys = {
         "sync_enabled",
+        "sync_mode",
         "gmail_label",
         "gmail_query",
         "default_visibility",
@@ -585,6 +590,11 @@ def _apply_config_patch(
             continue
         if k in ("sync_enabled", "sync_attachments", "drop_promotions"):
             current[k] = bool(v)
+        elif k == "sync_mode":
+            mode = str(v).strip().lower()
+            if mode not in VALID_GMAIL_SYNC_MODES:
+                raise ValueError(f"Unsupported sync_mode '{v}'. Choose one of: {', '.join(VALID_GMAIL_SYNC_MODES)}.")
+            current[k] = mode
         elif k == "max_daily_ingests":
             current[k] = max(1, min(500, int(v)))
         elif k == "poll_interval_minutes":

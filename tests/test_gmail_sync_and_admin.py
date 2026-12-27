@@ -499,3 +499,171 @@ def test_google_email_viewer_routes_enforce_auth_and_return_payload():
             api_read_google_email(message_id="missing123", response=read_resp, account=None, user=user)
         assert exc.value.status_code == 404
         assert read_resp.headers.get("cache-control") == "no-store"
+
+
+def test_gmail_prefilter_skips_draft_spam_trash_and_sent():
+    assert should_skip_gmail_message({"Subject": "Draft note"}, ["DRAFT"]) == (True, "system_draft")
+    assert should_skip_gmail_message({"Subject": "Win prize"}, ["SPAM"]) == (True, "system_spam")
+    assert should_skip_gmail_message({"Subject": "Old receipt"}, ["TRASH"]) == (True, "system_trash")
+    assert should_skip_gmail_message({"Subject": "Re: Dinner"}, ["SENT"]) == (True, "sent_mail")
+    # Default sync_mode is label_and_review and invalid sync_mode raises ValueError
+    cfg = connectors.default_connector_config("google")
+    assert cfg["sync_mode"] == "label_and_review"
+    with pytest.raises(ValueError):
+        connectors._apply_config_patch("google", {}, {"sync_mode": "invalid_mode"})
+
+
+def test_gmail_sync_label_only_fails_closed_when_label_missing():
+    from app.services.gmail_sync import _sync_gmail_for_token_pair
+
+    prof_resp = MagicMock(status_code=200)
+    prof_resp.json.return_value = {"historyId": "9001"}
+    labels_resp = MagicMock(status_code=200)
+    labels_resp.json.return_value = {"labels": [{"id": "INBOX", "name": "INBOX"}]}
+
+    row = {
+        "id": "00000000-0000-0000-0000-000000000010",
+        "username": "Brett",
+        "scope": "personal",
+        "account_email": "brett@example.com",
+        "config": {"sync_enabled": True, "sync_mode": "label_only", "gmail_label": "Krakari"},
+        "sync_cursor": {"history_id": "8900"},
+    }
+    saved_cursors: list[dict] = []
+
+    with (
+        patch("app.services.gmail_sync.httpx.get", side_effect=[prof_resp, labels_resp]) as mock_get,
+        patch("app.services.gmail_sync._save_cursor", side_effect=lambda _r, _u, c: saved_cursors.append(dict(c))),
+    ):
+        res = _sync_gmail_for_token_pair("tok", row, fallback_username="Brett", force=True)
+
+    assert res["ok"] is True
+    assert res["skipped"] == "label_not_found"
+    assert res["ingested"] == 0
+    assert mock_get.call_count == 2  # Never called /history or /messages!
+    assert "Krakari" in (saved_cursors[-1]["last_error"] or "")
+
+
+def test_gmail_sync_two_lane_review_and_manual_label_added():
+    import base64
+    from app.services.gmail_sync import _sync_gmail_for_token_pair
+
+    prof_resp = MagicMock(status_code=200)
+    prof_resp.json.return_value = {"historyId": "9100"}
+    labels_resp = MagicMock(status_code=200)
+    labels_resp.json.return_value = {"labels": [{"id": "Label_Krakari", "name": "Krakari"}]}
+    hist_resp = MagicMock(status_code=200)
+    hist_resp.json.return_value = {
+        "historyId": "9100",
+        "history": [
+            {"labelsAdded": [{"message": {"id": "msg_labeled"}}]},
+            {"messagesAdded": [{"message": {"id": "msg_relevant"}}, {"message": {"id": "msg_noise"}}]},
+        ],
+    }
+
+    meta_labeled = MagicMock(status_code=200)
+    meta_labeled.json.return_value = {
+        "id": "msg_labeled",
+        "threadId": "thr_1",
+        "labelIds": ["INBOX", "Label_Krakari"],
+        "snippet": "Plumber quote attached",
+        "payload": {"headers": [{"name": "From", "value": "joe@plumbing.test"}, {"name": "Subject", "value": "Water Heater Quote"}]},
+    }
+    b64_body = base64.urlsafe_b64encode(b"Hi Brett, here is the water heater replacement quote for $1,800.").decode("ascii")
+    full_labeled = MagicMock(status_code=200)
+    full_labeled.json.return_value = {
+        "id": "msg_labeled",
+        "threadId": "thr_1",
+        "snippet": "Plumber quote attached",
+        "payload": {
+            "mimeType": "text/plain",
+            "headers": [
+                {"name": "From", "value": "joe@plumbing.test"},
+                {"name": "Subject", "value": "Water Heater Quote"},
+                {"name": "Date", "value": "Sat, 26 Dec 2026 12:00:00 -0500"},
+            ],
+            "body": {"data": b64_body},
+        },
+    }
+
+    meta_relevant = MagicMock(status_code=200)
+    meta_relevant.json.return_value = {
+        "id": "msg_relevant",
+        "threadId": "thr_2",
+        "labelIds": ["INBOX"],
+        "snippet": "Reminder: Oakridge permission slip due Friday",
+        "payload": {"headers": [{"name": "From", "value": "office@oakridge.edu"}, {"name": "Subject", "value": "Field Trip Permission Slip"}]},
+    }
+    meta_noise = MagicMock(status_code=200)
+    meta_noise.json.return_value = {
+        "id": "msg_noise",
+        "threadId": "thr_3",
+        "labelIds": ["INBOX"],
+        "snippet": "Your package was delivered to your porch",
+        "payload": {"headers": [{"name": "From", "value": "ship@store.test"}, {"name": "Subject", "value": "Package Delivered"}]},
+    }
+
+    row = {
+        "id": "00000000-0000-0000-0000-000000000011",
+        "username": "Brett",
+        "scope": "household",
+        "label": "Family Email",
+        "account_email": "family@example.com",
+        "config": {"sync_enabled": True, "sync_mode": "label_and_review", "gmail_label": "Krakari"},
+        "sync_cursor": {"history_id": "9000"},
+    }
+    inserted_suggestions: list[dict] = []
+
+    def fake_classify(sender, subject, snippet):
+        if "Permission Slip" in subject:
+            return {"relevant": True, "category": "school", "reason": "School permission slip deadline"}
+        return {"relevant": False, "category": "other", "reason": "Routine delivery ping"}
+
+    with (
+        patch(
+            "app.services.gmail_sync.httpx.get",
+            side_effect=[prof_resp, labels_resp, hist_resp, meta_labeled, full_labeled, meta_relevant, meta_noise],
+        ),
+        patch("app.services.gmail_sync._already_ingested", return_value=False),
+        patch("app.services.gmail_sync._already_suggested", return_value=False),
+        patch("app.services.gmail_sync._classify_email_relevance", side_effect=fake_classify),
+        patch("app.services.gmail_sync.ingest_note", return_value=MagicMock(document_id="doc-1")) as mock_ingest,
+        patch("app.services.gmail_sync._emit_domain_event"),
+        patch("app.services.gmail_sync._insert_suggestion", side_effect=lambda **kw: inserted_suggestions.append(kw) or True),
+        patch("app.services.gmail_sync._save_cursor"),
+    ):
+        res = _sync_gmail_for_token_pair("tok", row, fallback_username="Brett", force=True)
+
+    assert res["ok"] is True
+    assert res["mode"] == "label_and_review"
+    assert res["ingested"] == 1
+    assert res["suggested"] == 1
+    assert res["skipped"] == 1
+    assert res["skip_reasons"] == {"triage_irrelevant": 1}
+    assert mock_ingest.call_count == 1
+    assert len(inserted_suggestions) == 1
+    assert inserted_suggestions[0]["subject"] == "Field Trip Permission Slip"
+    assert inserted_suggestions[0]["triage_category"] == "school"
+    assert inserted_suggestions[0]["visibility"] == "household"
+
+
+def test_gmail_suggestion_routes_delegate_with_user_circles():
+    from app.routers.connectors import (
+        api_dismiss_google_suggestion,
+        api_list_google_suggestions,
+        api_save_google_suggestion,
+    )
+
+    user = UserContext(username="Anusha", circles=["household", "parents"])
+    with patch("app.routers.connectors.list_pending_gmail_suggestions", return_value=[{"id": "s1"}]) as mock_list:
+        assert api_list_google_suggestions(limit=10, user=user) == [{"id": "s1"}]
+        mock_list.assert_called_once_with("Anusha", user_circles=["household", "parents"], limit=10)
+
+    with patch("app.routers.connectors.approve_gmail_suggestion", return_value={"ok": True, "document_id": "d1"}) as mock_save:
+        assert api_save_google_suggestion("s1", user=user) == {"ok": True, "document_id": "d1"}
+        mock_save.assert_called_once_with("s1", username="Anusha", user_circles=["household", "parents"])
+
+    with patch("app.routers.connectors.dismiss_gmail_suggestion", side_effect=ValueError("Gmail suggestion not found.")):
+        with pytest.raises(HTTPException) as exc:
+            api_dismiss_google_suggestion("missing", user=user)
+        assert exc.value.status_code == 404

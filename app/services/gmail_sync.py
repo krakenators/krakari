@@ -1,24 +1,31 @@
 """Incremental read-only `gmail-sync` ingestion pipe (Phase 3).
 
-Safety & cost guarantees:
-1. Deterministic 0-token pre-filter runs BEFORE any LLM call or OCR:
-   - Opt-in Gmail label / query scope (default label: `Krakari`).
+Safety & bloat-prevention guarantees:
+1. Two-lane architecture configurable per account (`sync_mode`):
+   - `label_and_review` (default): Labeled emails (`gmail_label`, e.g. `Krakari`) ALWAYS auto-ingest;
+     unlabeled `INBOX` emails that pass the 0-token filter AND strict metadata-only relevance triage
+     are queued in `gmail_sync_suggestions` for 1-tap Save / Dismiss (zero unapproved Vault bloat).
+   - `label_and_auto`: Labeled emails + unlabeled `INBOX` emails passing the strict relevance triage
+     auto-ingest directly (tagged `gmail-auto`).
+   - `label_only`: Only ingest emails carrying `gmail_label`; fails CLOSED if that label doesn't exist.
+2. Deterministic 0-token pre-filter runs BEFORE any LLM call or full-body download:
+   - Always skips `DRAFT`, `SPAM`, `TRASH` (and skips `SENT` / non-`INBOX` for unlabeled triage).
    - Drops newsletters (`List-Unsubscribe`, `Precedence: bulk|list`, `Auto-Submitted`).
    - Drops `CATEGORY_PROMOTIONS`, `CATEGORY_SOCIAL`, `CATEGORY_FORUMS` (when `drop_promotions=True`).
    - Drops OTP / 2FA / login-code emails.
    - Drops tiny inline signature/pixel images (< 15 KiB or `Content-Disposition: inline`).
    - Deduplicates strictly by `external_id = gmail:<message_id>`.
-2. First run records ONLY the current Gmail `historyId` (zero historical backfill flood).
-3. Hard daily ingest budget cap (`max_daily_ingests`, default 50/day) and per-sync cap (`15`).
-4. Strips quoted reply chains & HTML boilerplate locally before ingestion.
-5. Routes matching emails through Krakari's existing `ingest_note`, which automatically
-   runs the Phase 5B Stage 1 PII Shield before any cloud LLM call.
-6. Emits a lightweight `domain_events` outbox row (`capture.received`) in Postgres.
+3. Listens to both `messageAdded` AND `labelAdded` so manually labeling an email in Gmail syncs it.
+4. First run records ONLY the current Gmail `historyId` (zero historical backfill flood).
+5. Hard daily ingest/suggestion cap (`max_daily_ingests`, default 50/day) and per-sync cap (`15`).
+6. Strips quoted reply chains & HTML boilerplate locally before ingestion, routes through `ingest_note`
+   (Phase 5B Stage 1 PII Shield), and emits structured metadata-only sync logs (zero email content).
 """
 
 from __future__ import annotations
 
 import base64
+import html as _html
 import json
 import logging
 import re
@@ -28,16 +35,21 @@ from typing import Any
 import httpx
 
 from app.db import get_conn
+from app.llm import get_llm_client
 from app.schemas import NoteIngestRequest
 from app.services.connectors import (
-    _load_connector_row,
     _merge_config,
     get_valid_access_token,
     get_valid_access_token_by_id,
     update_connector_sync_cursor,
     update_connector_sync_cursor_by_id,
 )
-from app.services.google_connector import build_gmail_message_url
+from app.services.google_connector import (
+    _account_display_label,
+    _extract_gmail_parts,
+    build_gmail_message_url,
+)
+from app.services.household import shared_circles_for_sql
 from app.services.ingest import ingest_note
 
 logger = logging.getLogger(__name__)
@@ -47,6 +59,7 @@ MAX_MESSAGES_PER_SYNC = 15
 MIN_ATTACHMENT_BYTES = 15 * 1024  # Ignore < 15 KiB inline signature icons/pixels
 MAX_EMAIL_BODY_CHARS = 16_000
 
+_SYSTEM_SKIP_LABELS = {"DRAFT", "SPAM", "TRASH"}
 _PROMO_CATEGORIES = {"CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"}
 _OTP_SUBJECT_RE = re.compile(
     r"(?i)\b(one[- ]time\s+(?:pin|code|passcode|password)|verification\s+code|"
@@ -76,11 +89,17 @@ def should_skip_gmail_message(
     label_ids: list[str],
     *,
     drop_promotions: bool = True,
+    skip_sent: bool = True,
 ) -> tuple[bool, str]:
     """Deterministic 0-token pre-filter. Returns `(skip, reason)`."""
     h = {k.lower(): (v or "").strip() for k, v in headers.items()}
     labels = {str(lbl).upper() for lbl in (label_ids or [])}
 
+    if labels & _SYSTEM_SKIP_LABELS:
+        matched = sorted(labels & _SYSTEM_SKIP_LABELS)[0].lower()
+        return True, f"system_{matched}"
+    if skip_sent and "SENT" in labels and "INBOX" not in labels:
+        return True, "sent_mail"
     if drop_promotions and (labels & _PROMO_CATEGORIES):
         return True, "promo_or_social_category"
     if "LIST-UNSUBSCRIBE" in {k.upper() for k in h}:
@@ -124,17 +143,15 @@ def _extract_headers_map(payload: dict[str, Any]) -> dict[str, str]:
 
 
 def _extract_plain_text(payload: dict[str, Any]) -> str:
+    plain_text, _, _ = _extract_gmail_parts(payload)
+    if plain_text:
+        return plain_text
     mime = str(payload.get("mimeType") or "").lower()
     data = (payload.get("body") or {}).get("data")
     if mime == "text/plain" and data:
         padded = data + "=" * (-len(data) % 4)
         return base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace")
-    parts_text: list[str] = []
-    for part in payload.get("parts") or []:
-        t = _extract_plain_text(part)
-        if t:
-            parts_text.append(t)
-    return "\n\n".join(parts_text).strip()
+    return ""
 
 
 def _already_ingested(external_id: str) -> bool:
@@ -143,6 +160,77 @@ def _already_ingested(external_id: str) -> bool:
             "SELECT 1 FROM documents WHERE external_id = %s LIMIT 1",
             (external_id,),
         ).fetchone()
+    return row is not None
+
+
+def _already_suggested(external_id: str, owner_user: str) -> bool:
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT 1 FROM gmail_sync_suggestions
+            WHERE external_id = %s AND lower(owner_user) = lower(%s)
+            LIMIT 1
+            """,
+            (external_id, owner_user),
+        ).fetchone()
+    return row is not None
+
+
+def _insert_suggestion(
+    *,
+    connector_id: str | None,
+    owner_user: str,
+    visibility: str,
+    account_email: str | None,
+    account_label: str | None,
+    message_id: str,
+    thread_id: str,
+    external_id: str,
+    external_url: str,
+    sender: str,
+    subject: str,
+    message_date: str,
+    snippet: str,
+    triage_category: str,
+    triage_reason: str,
+) -> bool:
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            INSERT INTO gmail_sync_suggestions (
+                connector_id, owner_user, visibility, account_email, account_label,
+                message_id, thread_id, external_id, external_url,
+                sender, subject, message_date, snippet,
+                triage_category, triage_reason, status
+            )
+            VALUES (
+                %s::uuid, %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, 'pending'
+            )
+            ON CONFLICT (external_id, lower(owner_user)) DO NOTHING
+            RETURNING id
+            """,
+            (
+                str(connector_id) if connector_id else None,
+                owner_user,
+                visibility,
+                account_email,
+                account_label,
+                message_id,
+                thread_id,
+                external_id,
+                external_url,
+                sender[:240],
+                subject[:240],
+                message_date[:120],
+                snippet[:500],
+                triage_category[:32],
+                triage_reason[:160],
+            ),
+        ).fetchone()
+        conn.commit()
     return row is not None
 
 
@@ -194,6 +282,79 @@ def _save_cursor(row: dict[str, Any], username: str, cursor: dict[str, Any]) -> 
         update_connector_sync_cursor(username, "google", cursor)
 
 
+def _classify_email_relevance(sender: str, subject: str, snippet: str) -> dict[str, Any]:
+    try:
+        return get_llm_client().classify_email_relevance(
+            sender=sender,
+            subject=subject,
+            snippet=snippet,
+        )
+    except Exception:
+        logger.debug("Relevance classification error; failing closed", exc_info=True)
+        return {"relevant": False, "category": "other", "reason": "classifier_error"}
+
+
+def _ingest_gmail_full_message(
+    *,
+    headers: dict[str, str],
+    mid: str,
+    ext_id: str,
+    row: dict[str, Any],
+    username: str,
+    visibility: str,
+    tags: list[str] | None = None,
+) -> tuple[bool, str | None, str]:
+    """Fetch full Gmail message and ingest via `ingest_note`. Returns `(ok, document_id, skip_reason)`."""
+    msg_resp = httpx.get(
+        f"{GOOGLE_GMAIL_API}/users/me/messages/{mid}",
+        headers=headers,
+        params={"format": "full"},
+        timeout=15.0,
+        follow_redirects=False,
+    )
+    if msg_resp.status_code >= 400:
+        return False, None, f"fetch_http_{msg_resp.status_code}"
+
+    msg_json = msg_resp.json()
+    payload = msg_json.get("payload") or {}
+    hdrs = _extract_headers_map(payload)
+    subject = hdrs.get("Subject") or "(No Subject)"
+    sender = hdrs.get("From") or "Unknown Sender"
+    msg_date = hdrs.get("Date") or ""
+    snippet = _html.unescape(str(msg_json.get("snippet") or ""))
+    body_text = strip_reply_quotes(_extract_plain_text(payload) or snippet)
+    if len(body_text.strip()) < 20:
+        return False, None, "empty_or_too_short"
+
+    gmail_url = build_gmail_message_url(
+        str(msg_json.get("threadId") or mid),
+        row.get("account_email"),
+    )
+    note_text = f"Email from {sender}\nSubject: {subject}\nDate: {msg_date}\n\n{body_text}"
+    res = ingest_note(
+        NoteIngestRequest(
+            title=f"Email: {subject[:120]}",
+            text=note_text,
+            tags=list(tags or []),
+            visibility=visibility,  # type: ignore[arg-type]
+            owner_user=username,
+            external_source="gmail",
+            external_id=ext_id,
+            external_url=gmail_url,
+        )
+    )
+    doc_id = str(getattr(res, "document_id", "") or "")
+    _emit_domain_event(
+        event_type="capture.received",
+        aggregate_type="document",
+        aggregate_id=doc_id,
+        owner_user=username,
+        visibility=visibility,
+        payload={"source": "gmail", "external_id": ext_id, "subject": subject[:120]},
+    )
+    return True, doc_id, ""
+
+
 def sync_gmail_for_user(username: str, *, force: bool = False) -> dict[str, Any]:
     """Run one incremental read-only Gmail sync cycle for `username`'s personal Google connector."""
     token_pair = get_valid_access_token(username, "google")
@@ -229,15 +390,21 @@ def _sync_gmail_for_token_pair(
     row_scope = str(row.get("scope") or "personal").strip().lower()
     cfg = _merge_config("google", row.get("config"), scope=row_scope)
     cursor = dict(row.get("sync_cursor") or {})
+    acct_email = str(row.get("account_email") or username)
+    acct_label = _account_display_label(row)
 
     if not force and not cfg.get("sync_enabled"):
         return {"ok": True, "skipped": "sync_disabled"}
+
+    sync_mode = str(cfg.get("sync_mode") or "label_and_review").strip().lower()
+    if sync_mode not in ("label_and_review", "label_and_auto", "label_only"):
+        sync_mode = "label_and_review"
 
     headers = {"Authorization": f"Bearer {access_token}"}
     now_iso = datetime.now(timezone.utc).isoformat()
     today_str = date.today().isoformat()
 
-    # Daily ingest budget circuit breaker
+    # Daily ingest/suggestion budget circuit breaker
     daily_count = int(cursor.get("daily_ingest_count") or 0) if cursor.get("daily_ingest_date") == today_str else 0
     max_daily = max(1, int(cfg.get("max_daily_ingests") or 50))
     if daily_count >= max_daily:
@@ -271,6 +438,7 @@ def _sync_gmail_for_token_pair(
                 "last_synced_at": now_iso,
                 "last_checked_at": now_iso,
                 "last_ingested_count": 0,
+                "last_suggested_count": 0,
                 "last_skipped_count": 0,
                 "last_error": None,
                 "daily_ingest_date": today_str,
@@ -279,13 +447,21 @@ def _sync_gmail_for_token_pair(
             }
         )
         _save_cursor(row, username, cursor)
+        logger.info(
+            "Gmail sync initialized account=%s scope=%s mode=%s history_id=%s",
+            acct_email,
+            row_scope,
+            sync_mode,
+            latest_history_id,
+        )
         return {
             "ok": True,
             "initialized": True,
             "history_id": latest_history_id,
             "ingested": 0,
+            "suggested": 0,
             "skipped": 0,
-            "message": "Cursor initialized at latest Gmail state — future emails matching your filter will sync automatically.",
+            "message": "Cursor initialized at latest Gmail state — future matching emails will sync automatically.",
         }
 
     # Resolve optional Gmail label filter (default: "Krakari")
@@ -293,14 +469,36 @@ def _sync_gmail_for_token_pair(
     label_id = _fetch_label_id(headers, label_name) if label_name else None
     custom_query = str(cfg.get("gmail_query") or "").strip()
 
-    # Fetch incremental message IDs since prev_history_id
-    hist_params: dict[str, Any] = {
-        "startHistoryId": prev_history_id,
-        "historyTypes": "messageAdded",
-        "maxResults": MAX_MESSAGES_PER_SYNC,
-    }
-    if label_id:
-        hist_params["labelId"] = label_id
+    # SAFETY FIX 1: Fail CLOSED in `label_only` mode if the configured label doesn't exist in Gmail
+    if sync_mode == "label_only" and label_name and not label_id:
+        err = f'Gmail label "{label_name}" not found. Create it in Gmail or switch Sync Mode.'
+        cursor["last_checked_at"] = now_iso
+        cursor["last_error"] = err
+        _save_cursor(row, username, cursor)
+        logger.info(
+            "Gmail sync skipped account=%s scope=%s mode=%s reason=label_not_found label=%s",
+            acct_email,
+            row_scope,
+            sync_mode,
+            label_name,
+        )
+        return {
+            "ok": True,
+            "skipped": "label_not_found",
+            "ingested": 0,
+            "suggested": 0,
+            "message": err,
+        }
+
+    # Fetch incremental message IDs since prev_history_id (both messageAdded & labelAdded)
+    hist_params: list[tuple[str, str]] = [
+        ("startHistoryId", prev_history_id),
+        ("historyTypes", "messageAdded"),
+        ("historyTypes", "labelAdded"),
+        ("maxResults", str(MAX_MESSAGES_PER_SYNC)),
+    ]
+    if sync_mode == "label_only" and label_id:
+        hist_params.append(("labelId", label_id))
 
     candidate_ids: list[str] = []
     hist_resp = httpx.get(
@@ -316,7 +514,7 @@ def _sync_gmail_for_token_pair(
         cursor["last_checked_at"] = now_iso
         cursor["last_error"] = "Gmail history cursor expired; re-anchored at latest state."
         _save_cursor(row, username, cursor)
-        return {"ok": True, "reanchored": True, "history_id": latest_history_id, "ingested": 0, "skipped": 0}
+        return {"ok": True, "reanchored": True, "history_id": latest_history_id, "ingested": 0, "suggested": 0, "skipped": 0}
     if hist_resp.status_code >= 400:
         err = f"Gmail history error (HTTP {hist_resp.status_code})"
         cursor["last_error"] = err
@@ -327,14 +525,15 @@ def _sync_gmail_for_token_pair(
     hist_data = hist_resp.json()
     seen_ids: set[str] = set()
     for entry in hist_data.get("history") or []:
-        for added in entry.get("messagesAdded") or []:
-            msg_meta = added.get("message") or {}
-            mid = str(msg_meta.get("id") or "")
-            if mid and mid not in seen_ids:
-                seen_ids.add(mid)
-                candidate_ids.append(mid)
+        for bucket in ("messagesAdded", "labelsAdded"):
+            for item in entry.get(bucket) or []:
+                msg_meta = item.get("message") or {}
+                mid = str(msg_meta.get("id") or "")
+                if mid and mid not in seen_ids:
+                    seen_ids.add(mid)
+                    candidate_ids.append(mid)
 
-    # Also support custom query checks for manual sync if label wasn't matched
+    # Also support custom query checks for manual sync if history had no hits
     if custom_query and not candidate_ids and force:
         list_resp = httpx.get(
             f"{GOOGLE_GMAIL_API}/users/me/messages",
@@ -351,78 +550,158 @@ def _sync_gmail_for_token_pair(
                     candidate_ids.append(mid)
 
     ingested = 0
+    suggested = 0
     skipped = 0
     skip_reasons: dict[str, int] = {}
     default_vis = "private" if row_scope == "personal" else row_scope
     visibility = str(cfg.get("default_visibility") or default_vis)
     drop_promos = bool(cfg.get("drop_promotions", True))
 
+    def _bump_skip(reason_key: str) -> None:
+        nonlocal skipped
+        skipped += 1
+        skip_reasons[reason_key] = skip_reasons.get(reason_key, 0) + 1
+
     for mid in candidate_ids[:MAX_MESSAGES_PER_SYNC]:
         if daily_count >= max_daily:
             break
         ext_id = f"gmail:{mid}"
         if _already_ingested(ext_id):
-            skipped += 1
-            skip_reasons["duplicate"] = skip_reasons.get("duplicate", 0) + 1
+            _bump_skip("duplicate")
             continue
 
-        msg_resp = httpx.get(
+        # Lightweight metadata-only fetch first so dropped / review-only emails never download bodies
+        meta_resp = httpx.get(
             f"{GOOGLE_GMAIL_API}/users/me/messages/{mid}",
             headers=headers,
-            params={"format": "full"},
-            timeout=15.0,
+            params={
+                "format": "metadata",
+                "metadataHeaders": [
+                    "From",
+                    "Subject",
+                    "Date",
+                    "List-Unsubscribe",
+                    "Precedence",
+                    "Auto-Submitted",
+                ],
+            },
+            timeout=12.0,
             follow_redirects=False,
         )
-        if msg_resp.status_code >= 400:
-            skipped += 1
+        if meta_resp.status_code >= 400:
+            _bump_skip(f"meta_http_{meta_resp.status_code}")
             continue
 
-        msg_json = msg_resp.json()
-        payload = msg_json.get("payload") or {}
+        meta_json = meta_resp.json()
+        payload = meta_json.get("payload") or {}
         hdrs = _extract_headers_map(payload)
-        labels = list(msg_json.get("labelIds") or [])
+        labels = list(meta_json.get("labelIds") or [])
+        labels_upper = {str(lbl).upper() for lbl in labels}
 
-        skip, reason = should_skip_gmail_message(hdrs, labels, drop_promotions=drop_promos)
+        is_vip_labeled = bool(label_id and label_id in labels)
+
+        # Lane 1: Explicitly labeled with user's configured Gmail label -> guaranteed auto-ingest
+        # (still protects against DRAFT / SPAM / TRASH)
+        if is_vip_labeled:
+            if labels_upper & _SYSTEM_SKIP_LABELS:
+                matched = sorted(labels_upper & _SYSTEM_SKIP_LABELS)[0].lower()
+                _bump_skip(f"system_{matched}")
+                continue
+            ok, _, fail_reason = _ingest_gmail_full_message(
+                headers=headers,
+                mid=mid,
+                ext_id=ext_id,
+                row=row,
+                username=username,
+                visibility=visibility,
+                tags=["gmail-labeled"],
+            )
+            if ok:
+                ingested += 1
+                daily_count += 1
+            else:
+                _bump_skip(fail_reason or "ingest_skipped")
+            continue
+
+        # In `label_only` mode, ignore anything not carrying the configured label
+        if sync_mode == "label_only" and label_name:
+            _bump_skip("not_labeled")
+            continue
+
+        # Lane 2: Unlabeled email -> must be in INBOX and survive deterministic 0-token filter
+        if "INBOX" not in labels_upper:
+            _bump_skip("not_in_inbox")
+            continue
+
+        skip, reason = should_skip_gmail_message(
+            hdrs,
+            labels,
+            drop_promotions=drop_promos,
+            skip_sent=True,
+        )
         if skip:
-            skipped += 1
-            skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+            _bump_skip(reason)
             continue
 
         subject = hdrs.get("Subject") or "(No Subject)"
         sender = hdrs.get("From") or "Unknown Sender"
         msg_date = hdrs.get("Date") or ""
-        body_text = strip_reply_quotes(_extract_plain_text(payload) or str(msg_json.get("snippet") or ""))
-        if len(body_text.strip()) < 20:
-            skipped += 1
-            skip_reasons["empty_or_too_short"] = skip_reasons.get("empty_or_too_short", 0) + 1
+        snippet = _html.unescape(str(meta_json.get("snippet") or ""))
+
+        if sync_mode == "label_and_review" and _already_suggested(ext_id, username):
+            _bump_skip("already_suggested")
             continue
 
-        gmail_url = build_gmail_message_url(
-            str(msg_json.get("threadId") or mid),
-            row.get("account_email"),
-        )
-        note_text = f"Email from {sender}\nSubject: {subject}\nDate: {msg_date}\n\n{body_text}"
-        res = ingest_note(
-            NoteIngestRequest(
-                title=f"Email: {subject[:120]}",
-                text=note_text,
-                visibility=visibility,  # type: ignore[arg-type]
+        # Strict metadata-only (~100 token) household relevance gate
+        triage = _classify_email_relevance(sender, subject, snippet)
+        if not triage.get("relevant"):
+            _bump_skip("triage_irrelevant")
+            continue
+
+        triage_cat = str(triage.get("category") or "other")
+        triage_reason = str(triage.get("reason") or "Household-relevant email")
+
+        if sync_mode == "label_and_auto":
+            ok, _, fail_reason = _ingest_gmail_full_message(
+                headers=headers,
+                mid=mid,
+                ext_id=ext_id,
+                row=row,
+                username=username,
+                visibility=visibility,
+                tags=["gmail-auto", triage_cat],
+            )
+            if ok:
+                ingested += 1
+                daily_count += 1
+            else:
+                _bump_skip(fail_reason or "ingest_skipped")
+        else:
+            # Default: `label_and_review` -> store lightweight 1-tap suggestion (no body stored!)
+            thread_id = str(meta_json.get("threadId") or mid)
+            gmail_url = build_gmail_message_url(thread_id, row.get("account_email"))
+            inserted = _insert_suggestion(
+                connector_id=str(row["id"]) if row.get("id") else None,
                 owner_user=username,
-                external_source="gmail",
+                visibility=visibility,
+                account_email=row.get("account_email"),
+                account_label=acct_label,
+                message_id=mid,
+                thread_id=thread_id,
                 external_id=ext_id,
                 external_url=gmail_url,
+                sender=sender,
+                subject=subject,
+                message_date=msg_date,
+                snippet=snippet,
+                triage_category=triage_cat,
+                triage_reason=triage_reason,
             )
-        )
-        ingested += 1
-        daily_count += 1
-        _emit_domain_event(
-            event_type="capture.received",
-            aggregate_type="document",
-            aggregate_id=str(getattr(res, "document_id", "")),
-            owner_user=username,
-            visibility=visibility,
-            payload={"source": "gmail", "external_id": ext_id, "subject": subject[:120]},
-        )
+            if inserted:
+                suggested += 1
+                daily_count += 1
+            else:
+                _bump_skip("already_suggested")
 
     new_hist = str(hist_data.get("historyId") or latest_history_id)
     cursor.update(
@@ -431,6 +710,7 @@ def _sync_gmail_for_token_pair(
             "last_synced_at": now_iso,
             "last_checked_at": now_iso,
             "last_ingested_count": ingested,
+            "last_suggested_count": suggested,
             "last_skipped_count": skipped,
             "last_skip_reasons": skip_reasons,
             "last_error": None,
@@ -439,15 +719,200 @@ def _sync_gmail_for_token_pair(
         }
     )
     _save_cursor(row, username, cursor)
+    logger.info(
+        "Gmail sync account=%s scope=%s mode=%s ingested=%d suggested=%d skipped=%d daily=%d/%d reasons=%s",
+        acct_email,
+        row_scope,
+        sync_mode,
+        ingested,
+        suggested,
+        skipped,
+        daily_count,
+        max_daily,
+        json.dumps(skip_reasons, sort_keys=True),
+    )
     return {
         "ok": True,
         "history_id": new_hist,
+        "mode": sync_mode,
         "ingested": ingested,
+        "suggested": suggested,
         "skipped": skipped,
         "skip_reasons": skip_reasons,
         "daily_count": daily_count,
         "max_daily": max_daily,
     }
+
+
+# ---------------------------------------------------------------------------
+# 1-Tap Review Queue (list / save / dismiss pending Gmail sync suggestions)
+# ---------------------------------------------------------------------------
+
+
+def list_pending_gmail_suggestions(
+    username: str | None,
+    *,
+    user_circles: list[str] | None = None,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """Return pending 1-tap Gmail suggestions visible to `username` and their circles."""
+    if not username:
+        return []
+    allowed_circles = shared_circles_for_sql(user_circles)
+    lim = max(1, min(int(limit or 12), 30))
+    try:
+        with get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, connector_id, owner_user, visibility, account_email, account_label,
+                       message_id, thread_id, external_id, external_url,
+                       sender, subject, message_date, snippet,
+                       triage_category, triage_reason, status, created_at
+                FROM gmail_sync_suggestions
+                WHERE status = 'pending'
+                  AND (
+                      visibility = 'household'
+                      OR lower(owner_user) = lower(%s)
+                      OR visibility = ANY(%s)
+                  )
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (username, allowed_circles, lim),
+            ).fetchall()
+    except Exception:
+        logger.debug("gmail_sync_suggestions query unavailable", exc_info=True)
+        return []
+
+    return [
+        {
+            "id": str(r["id"]),
+            "connector_id": str(r["connector_id"]) if r.get("connector_id") else None,
+            "owner_user": r["owner_user"],
+            "visibility": r["visibility"],
+            "account_email": r.get("account_email"),
+            "account_label": r.get("account_label"),
+            "message_id": r["message_id"],
+            "thread_id": r.get("thread_id"),
+            "external_url": r.get("external_url"),
+            "sender": r.get("sender") or "",
+            "subject": r.get("subject") or "(No Subject)",
+            "message_date": r.get("message_date") or "",
+            "snippet": r.get("snippet") or "",
+            "triage_category": r.get("triage_category") or "other",
+            "triage_reason": r.get("triage_reason") or "",
+            "status": r["status"],
+            "created_at": r["created_at"].isoformat() if isinstance(r.get("created_at"), datetime) else None,
+        }
+        for r in rows
+    ]
+
+
+def _load_accessible_suggestion(
+    suggestion_id: str,
+    username: str,
+    user_circles: list[str] | None = None,
+) -> dict[str, Any] | None:
+    allowed_circles = shared_circles_for_sql(user_circles)
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT id, connector_id, owner_user, visibility, account_email, account_label,
+                   message_id, thread_id, external_id, external_url,
+                   sender, subject, message_date, snippet,
+                   triage_category, triage_reason, status, document_id
+            FROM gmail_sync_suggestions
+            WHERE id = %s::uuid
+              AND (
+                  visibility = 'household'
+                  OR lower(owner_user) = lower(%s)
+                  OR visibility = ANY(%s)
+              )
+            LIMIT 1
+            """,
+            (str(suggestion_id), username, allowed_circles),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def approve_gmail_suggestion(
+    suggestion_id: str,
+    *,
+    username: str,
+    user_circles: list[str] | None = None,
+) -> dict[str, Any]:
+    """Approve a pending Gmail suggestion: fetch full email live and ingest into Vault."""
+    sug = _load_accessible_suggestion(suggestion_id, username, user_circles)
+    if not sug:
+        raise ValueError("Gmail suggestion not found.")
+    if sug["status"] == "saved" and sug.get("document_id"):
+        return {"ok": True, "already_saved": True, "document_id": str(sug["document_id"]), "subject": sug["subject"]}
+
+    token_pair = None
+    if sug.get("connector_id"):
+        token_pair = get_valid_access_token_by_id(str(sug["connector_id"]))
+    if not token_pair:
+        token_pair = get_valid_access_token(sug["owner_user"], "google")
+    if not token_pair:
+        raise ValueError("Connected Google account is unavailable or needs reconnection.")
+
+    access_token, row = token_pair
+    headers = {"Authorization": f"Bearer {access_token}"}
+    tags = ["gmail-triaged"]
+    if sug.get("triage_category") and sug["triage_category"] != "other":
+        tags.append(str(sug["triage_category"]))
+
+    ok, doc_id, fail_reason = _ingest_gmail_full_message(
+        headers=headers,
+        mid=str(sug["message_id"]),
+        ext_id=str(sug["external_id"]),
+        row=row,
+        username=username,
+        visibility=str(sug["visibility"] or "private"),
+        tags=tags,
+    )
+    if not ok:
+        raise ValueError(f"Could not save email from Gmail ({fail_reason or 'unavailable'}).")
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE gmail_sync_suggestions
+            SET status = 'saved',
+                document_id = %s::uuid,
+                acted_by = %s,
+                acted_at = now()
+            WHERE id = %s::uuid
+            """,
+            (doc_id or None, username, str(suggestion_id)),
+        )
+        conn.commit()
+    return {"ok": True, "document_id": doc_id, "subject": sug["subject"]}
+
+
+def dismiss_gmail_suggestion(
+    suggestion_id: str,
+    *,
+    username: str,
+    user_circles: list[str] | None = None,
+) -> dict[str, Any]:
+    """Dismiss a pending Gmail suggestion so it will not be re-suggested."""
+    sug = _load_accessible_suggestion(suggestion_id, username, user_circles)
+    if not sug:
+        raise ValueError("Gmail suggestion not found.")
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE gmail_sync_suggestions
+            SET status = 'dismissed',
+                acted_by = %s,
+                acted_at = now()
+            WHERE id = %s::uuid
+            """,
+            (username, str(suggestion_id)),
+        )
+        conn.commit()
+    return {"ok": True, "dismissed": True}
 
 
 def process_due_connector_syncs(now_utc: datetime | None = None) -> dict[str, int]:

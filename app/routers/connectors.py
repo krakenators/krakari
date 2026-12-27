@@ -24,7 +24,13 @@ from app.services.connectors import (
     update_connector_config,
     update_connector_config_by_id,
 )
-from app.services.gmail_sync import sync_gmail_for_connector, sync_gmail_for_user
+from app.services.gmail_sync import (
+    approve_gmail_suggestion,
+    dismiss_gmail_suggestion,
+    list_pending_gmail_suggestions,
+    sync_gmail_for_connector,
+    sync_gmail_for_user,
+)
 from app.services.google_connector import lookup_gmail_for_user, read_gmail_message_for_user
 
 router = APIRouter(prefix="/api/connectors", tags=["connectors"])
@@ -33,6 +39,7 @@ admin_router = APIRouter(prefix="/api/admin/connectors", tags=["admin-connectors
 
 class ConnectorConfigPatch(BaseModel):
     sync_enabled: bool | None = None
+    sync_mode: str | None = None
     gmail_label: str | None = None
     gmail_query: str | None = None
     default_visibility: str | None = None
@@ -105,6 +112,46 @@ def api_read_google_email(
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail=res.get("error") or "Email not found.")
     return res
+
+
+@router.get("/google/suggestions")
+def api_list_google_suggestions(
+    limit: int = Query(default=12, ge=1, le=30),
+    user: UserContext = Depends(get_user_context),
+) -> list[dict[str, Any]]:
+    return list_pending_gmail_suggestions(user.username, user_circles=user.circles, limit=limit)
+
+
+@router.post("/google/suggestions/{suggestion_id}/save")
+def api_save_google_suggestion(
+    suggestion_id: str,
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    try:
+        return approve_gmail_suggestion(
+            suggestion_id,
+            username=user.username,
+            user_circles=user.circles,
+        )
+    except ValueError as exc:
+        detail = str(exc)
+        status_code = 404 if "not found" in detail.lower() else 400
+        raise HTTPException(status_code=status_code, detail=detail) from exc
+
+
+@router.post("/google/suggestions/{suggestion_id}/dismiss")
+def api_dismiss_google_suggestion(
+    suggestion_id: str,
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    try:
+        return dismiss_gmail_suggestion(
+            suggestion_id,
+            username=user.username,
+            user_circles=user.circles,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/{provider}/connect")

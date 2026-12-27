@@ -893,6 +893,64 @@ class LLMClient:
             logger.exception("LLM metadata extraction failed; falling back to basic ingest")
             return None
 
+    def classify_email_relevance(
+        self,
+        *,
+        sender: str,
+        subject: str,
+        snippet: str,
+    ) -> dict[str, Any]:
+        """Strict ~100-token metadata-only household relevance classifier for unlabeled Gmail triage.
+
+        Fails closed (`relevant=False`) on error or uncertainty so Vault stays bloat-free.
+        All outbound text is automatically tokenized by `_create_completion` (Phase 5B PII Shield).
+        """
+        if not self._client:
+            return {"relevant": False, "category": "other", "reason": "llm_unavailable"}
+
+        system_prompt = (
+            "You triage unlabeled incoming household emails using ONLY From, Subject, and Snippet.\n"
+            "Return strict JSON: {\"relevant\": true|false, \"category\": "
+            "\"travel\"|\"medical\"|\"school\"|\"bills\"|\"home\"|\"warranty\"|\"finance\"|\"other\", "
+            "\"reason\": \"short <=10 word explanation\"}.\n"
+            "Be STRICT and default to relevant=false when unsure.\n"
+            "Mark relevant=true ONLY for emails containing durable household facts, appointments, or obligations:\n"
+            "- Travel itineraries, flight/hotel/car confirmations or schedule changes\n"
+            "- Medical, dental, or veterinary appointments, lab/visit summaries, prescriptions\n"
+            "- School, daycare, sports, or permission-slip notices and deadlines\n"
+            "- Bills, utility statements, insurance policies/claims, HOA, tax, or government notices\n"
+            "- Home/vehicle repair quotes, service receipts, contractor schedules, major warranties\n"
+            "Mark relevant=false for: marketing, newsletters, coupons, routine package-shipped/delivered pings, "
+            "social/forum alerts, generic account login/security alerts, casual short chatter, or ads."
+        )
+        user_prompt = (
+            f"From: {(sender or '')[:200]}\n"
+            f"Subject: {(subject or '')[:240]}\n"
+            f"Snippet: {(snippet or '')[:420]}"
+        )
+        try:
+            completion = self._create_completion(
+                "classify_email_relevance",
+                model=self.extraction_model,
+                temperature=0.0,
+                response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            )
+            raw = (completion.choices[0].message.content or "{}").strip()
+            data = json.loads(raw)
+            relevant = bool(data.get("relevant") is True)
+            cat = str(data.get("category") or "other").strip().lower()[:32]
+            if cat not in ("travel", "medical", "school", "bills", "home", "warranty", "finance", "other"):
+                cat = "other"
+            reason = str(data.get("reason") or "").strip()[:120]
+            return {"relevant": relevant, "category": cat, "reason": reason}
+        except Exception:
+            logger.debug("Email relevance classifier failed; failing closed to ignore", exc_info=True)
+            return {"relevant": False, "category": "other", "reason": "classifier_error"}
+
     def answer_with_tools(
         self,
         question: str,
