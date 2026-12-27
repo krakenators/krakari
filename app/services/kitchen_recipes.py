@@ -10,6 +10,7 @@ import logging
 import re
 import socket
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 from uuid import UUID
@@ -22,9 +23,18 @@ from app.config import get_settings
 from app.db import get_conn
 from app.embeddings import EmbeddingClient
 from app.llm import LLMClient
-from app.schemas import IngestResponse
+from app.registries import (
+    CaptureContext,
+    CaptureDomainSpec,
+    CaptureOutcome,
+    ToolSpec,
+    capture_domain_registry,
+    tool_registry,
+)
+from app.schemas import IngestResponse, NoteIngestRequest
 from app.services.household import normalize_circle, shared_circles_for_sql
 from app.services.ingest import (
+    _extract_file_from_path,
     _finalize_document_content,
     _lookup_existing_by_external,
     _lookup_existing_by_hash,
@@ -32,6 +42,7 @@ from app.services.ingest import (
     update_document_progress,
 )
 from app.services.search import get_document_by_id
+from app.storage import get_storage
 
 logger = logging.getLogger(__name__)
 
@@ -1057,8 +1068,6 @@ def _tool_import_recipe_url(args: dict[str, Any], ctx: dict[str, Any]) -> dict[s
         return {"ok": False, "error": str(exc)}
 
 
-from app.registries import ToolSpec, tool_registry  # noqa: E402
-
 tool_registry.register(
     ToolSpec(
         name="import_recipe_url",
@@ -1086,3 +1095,254 @@ tool_registry.register(
         handler=_tool_import_recipe_url,
     )
 )
+
+
+# ---------------------------------------------------------------------------
+# Self-contained Capture Domain Plugin (`kitchen` Recipes Vault)
+# ---------------------------------------------------------------------------
+
+
+def _source_type_for_recipe_attachment(filename: str, mime: str) -> str:
+    lower_name = filename.lower()
+    lower_mime = mime.lower()
+    if lower_name.endswith(".pdf") or "pdf" in lower_mime:
+        return "pdf"
+    if lower_mime.startswith("image/") or lower_name.endswith((".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")):
+        return "photo"
+    return "note"
+
+
+def _handle_kitchen_recipe_capture(ctx: CaptureContext) -> CaptureOutcome:
+    """Capture domain handler for `kitchen`: extract structured recipe metadata from PDFs, photos, or text."""
+    from app.services.capture_router import (
+        _invoke_note_ingester,
+        _serialize_capture_result,
+        handle_document_capture,
+    )
+
+    if ctx.progress_cb:
+        ctx.progress_cb("extracting", {"message": "Detected Kitchen Recipe — extracting ingredients & steps…", "percent": 40})
+
+    text_parts: list[str] = []
+    if ctx.caption and ctx.caption.strip():
+        text_parts.append(ctx.caption.strip())
+    if ctx.text and ctx.text.strip():
+        text_parts.append(ctx.text.strip())
+
+    first_att_info: dict[str, Any] | None = None
+    for idx, att in enumerate(ctx.attachments):
+        fp = Path(att["file_path"])
+        filename = str(att.get("filename") or fp.name)[:180]
+        mime = str(att.get("content_type") or "application/octet-stream").lower()
+        if first_att_info is None:
+            first_att_info = {"path": fp, "filename": filename, "mime": mime, "content_hash": att.get("content_hash")}
+        if fp.is_file():
+            try:
+                extracted, _, _ = _extract_file_from_path(fp, filename, mime, progress_cb=ctx.progress_cb)
+                if extracted and extracted.strip():
+                    text_parts.append(extracted.strip())
+            except Exception:
+                logger.warning("Recipe text extraction failed for attachment %s", filename, exc_info=True)
+        if ctx.progress_cb and ctx.attachments:
+            pct = 40 + int(25 * ((idx + 1) / len(ctx.attachments)))
+            ctx.progress_cb("extracting", {"message": f"Read {idx + 1}/{len(ctx.attachments)} recipe file(s)…", "percent": pct})
+
+    combined_text = "\n\n".join(p for p in text_parts if p).strip()
+    if not combined_text:
+        return handle_document_capture(ctx)
+
+    if ctx.progress_cb:
+        ctx.progress_cb("parsing", {"message": "Structuring recipe title, ingredients & steps…", "percent": 70})
+
+    parsed: dict[str, Any] | None = None
+    try:
+        llm = LLMClient()
+        if llm.enabled:
+            parsed = llm.extract_recipe_structured(combined_text)
+    except Exception:
+        logger.warning("Structured recipe extraction failed; falling back to heuristic parser", exc_info=True)
+
+    explicit_title = (ctx.title or "").strip()
+    if explicit_title.lower().startswith("email:"):
+        explicit_title = ""
+
+    if parsed and (parsed.get("ingredients") or parsed.get("instructions")):
+        final_title = (
+            str(parsed.get("title") or "").strip()
+            or explicit_title
+            or (ctx.title or "").strip()
+            or combined_text.splitlines()[0][:80]
+            or "Saved Recipe"
+        ).strip()
+        parsed["title"] = final_title
+        md_text = _render_recipe_markdown(parsed)
+        ingredients = [str(x).strip() for x in (parsed.get("ingredients") or []) if str(x).strip()]
+        instructions = [str(x).strip() for x in (parsed.get("instructions") or []) if str(x).strip()]
+        recipe_meta: dict[str, Any] = {
+            "description": parsed.get("description"),
+            "prep_time": parsed.get("prep_time"),
+            "cook_time": parsed.get("cook_time"),
+            "total_time": parsed.get("total_time"),
+            "servings": parsed.get("servings"),
+            "ingredients": ingredients,
+            "instructions": instructions,
+        }
+        merged_tags = sorted(
+            set(
+                [
+                    *(str(t).strip().lower() for t in (parsed.get("tags") or []) if str(t).strip()),
+                    *(t.strip().lower() for t in (ctx.tags or []) if t.strip()),
+                    "recipe",
+                ]
+            )
+        )
+    else:
+        final_title = (
+            explicit_title
+            or (ctx.title or "").strip()
+            or combined_text.splitlines()[0][:80]
+            or (first_att_info["filename"] if first_att_info else "Saved Recipe")
+        ).strip()
+        md_text = combined_text
+        ingredients = extract_ingredients_from_document({"raw_text": combined_text})
+        recipe_meta = {"ingredients": ingredients}
+        merged_tags = sorted(set([*(t.strip().lower() for t in (ctx.tags or []) if t.strip()), "recipe"]))
+
+    s3_bucket: str | None = None
+    s3_key: str | None = None
+    mime_type = "text/markdown"
+    source_type = "note"
+    if first_att_info is not None:
+        source_type = _source_type_for_recipe_attachment(first_att_info["filename"], first_att_info["mime"])
+        if ctx.note_ingester is None and first_att_info["path"].is_file():
+            storage = get_storage()
+            if storage.enabled:
+                try:
+                    raw_hash = str(
+                        first_att_info.get("content_hash")
+                        or hashlib.sha256(first_att_info["path"].read_bytes()).hexdigest()
+                    )
+                    s3_bucket, s3_key = storage.upload_file_path(
+                        first_att_info["path"],
+                        first_att_info["filename"],
+                        raw_hash,
+                        content_type=first_att_info["mime"],
+                    )
+                    mime_type = first_att_info["mime"]
+                except Exception:
+                    logger.warning("Failed to archive original recipe file %s to BlobStore", first_att_info["filename"], exc_info=True)
+
+    if ctx.note_ingester is not None:
+        res = _invoke_note_ingester(
+            ctx.note_ingester,
+            NoteIngestRequest(
+                title=final_title,
+                text=md_text,
+                doc_date=ctx.doc_date,
+                ingested_by=ctx.owner_user,
+                category="recipe",
+                entities=list(ctx.entities or []),
+                tags=merged_tags,
+                metadata={**dict(ctx.note_metadata or {}), "recipe": recipe_meta},
+                visibility=ctx.visibility,  # type: ignore[arg-type]
+                domain="kitchen",  # type: ignore[arg-type]
+                owner_user=ctx.owner_user,
+                external_source=ctx.external_source,
+                external_id=ctx.external_id,
+                external_url=ctx.external_url,
+            ),
+            ctx.user_circles,
+        )
+    else:
+        content_hash = hashlib.sha256(f"recipe_capture:{md_text}".encode("utf-8")).hexdigest()
+        res = ingest_content(
+            source_type=source_type,
+            raw_text=md_text,
+            content_hash=content_hash,
+            title=final_title,
+            doc_date=ctx.doc_date,
+            ingested_by=ctx.owner_user,
+            owner_user=ctx.owner_user,
+            category="recipe",
+            entities=list(ctx.entities or []),
+            tags=merged_tags,
+            metadata={**dict(ctx.note_metadata or {}), "recipe": recipe_meta},
+            s3_bucket=s3_bucket,
+            s3_key=s3_key,
+            mime_type=mime_type,
+            visibility=ctx.visibility,
+            domain="kitchen",
+            external_source=ctx.external_source,
+            external_id=ctx.external_id,
+            external_url=ctx.external_url,
+            user_circles=ctx.user_circles,
+        )
+
+    doc_id = str(getattr(res, "document_id", "") or "") or None
+    cap = _serialize_capture_result(
+        res,
+        fallback_title=final_title,
+        fallback_category="recipe",
+        domain="kitchen",
+        filename=first_att_info["filename"] if first_att_info else None,
+    )
+    cap["title"] = getattr(res, "title", None) or final_title
+    recipe_link = f"/kitchen?tab=recipes&recipe={doc_id}" if doc_id else "/kitchen?tab=recipes"
+    ing_note = f" ({len(ingredients)} ingredient{'s' if len(ingredients) != 1 else ''})" if ingredients else ""
+    summary_text = (
+        f"Detected **Kitchen Recipe** — saved **{final_title}**{ing_note} into Kitchen Recipes.\n\n"
+        f"[Open Recipes →]({recipe_link})"
+    )
+
+    return CaptureOutcome(
+        domain="kitchen",
+        visibility=ctx.visibility,
+        document_id=doc_id,
+        title=final_title,
+        summary=summary_text[:240],
+        category="recipe",
+        chunks_created=int(getattr(res, "chunks_created", 0) or 0),
+        events_created=int(getattr(res, "events_created", 0) or 0),
+        attachments_queued=len(ctx.attachments),
+        captures=[cap],
+        chat_markdown=summary_text,
+        chat_tool_calls=["smart_capture", "save_recipe"],
+        chat_metadata={
+            "domain": "kitchen",
+            "smart_capture_status": "done",
+            "captures": [cap],
+        },
+        thread_title=final_title,
+        extra={
+            "ingredients_count": len(ingredients),
+            "structured_recipe": bool(parsed and (parsed.get("ingredients") or parsed.get("instructions"))),
+        },
+    )
+
+
+KITCHEN_RECIPE_CAPTURE_SPEC = CaptureDomainSpec(
+    domain="kitchen",
+    label="Kitchen Recipe",
+    description=(
+        "A recipe card, cookbook page photo, recipe screenshot, or cooking instructions with "
+        "an ingredients list and preparation steps."
+    ),
+    policy_domain="kitchen",
+    default_category="recipe",
+    classifier_rules=(
+        "Cookbook pages, recipe cards, or cooking instructions with ingredients & directions -> `kitchen`.",
+    ),
+    handler=_handle_kitchen_recipe_capture,
+    chat_cta_markdown="[Open Recipes →](/kitchen?tab=recipes)",
+)
+
+
+def register_capture_domain() -> None:
+    """Register the `kitchen` recipe capture domain spec and structured handler."""
+    if capture_domain_registry.get(KITCHEN_RECIPE_CAPTURE_SPEC.domain) is None:
+        capture_domain_registry.register(KITCHEN_RECIPE_CAPTURE_SPEC)
+    else:
+        capture_domain_registry.register_handler(KITCHEN_RECIPE_CAPTURE_SPEC.domain, _handle_kitchen_recipe_capture)
+
+
+register_capture_domain()

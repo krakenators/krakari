@@ -558,3 +558,89 @@ def test_enqueue_headless_smart_capture_and_process_updates_suggestion_without_c
     assert any("UPDATE gmail_sync_suggestions" in s for s in executed_sql)
 
 
+def test_kitchen_recipe_capture_plugin_extracts_structured_metadata_from_pdf(tmp_path: Path):
+    from app.registries import capture_domain_registry
+    from app.services.bootstrap import bootstrap_domain_plugins
+    from app.services.capture_router import dispatch_capture
+    from app.services.input_classifier import ClassificationResult
+
+    bootstrap_domain_plugins()
+    assert capture_domain_registry.get("kitchen") is not None
+    assert capture_domain_registry._handlers.get("kitchen") is not None
+    assert capture_domain_registry._handlers.get("kitchen_deals") is not None
+
+    pdf = tmp_path / "scan_4092.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake recipe pdf")
+    recipe_doc_id = uuid4()
+    saved_calls: list[dict] = []
+
+    def fake_ingest_content(**kwargs):
+        saved_calls.append(kwargs)
+        return MagicMock(
+            document_id=recipe_doc_id,
+            title=kwargs["title"],
+            summary="Lemon herb roasted chicken",
+            category="recipe",
+            domain="kitchen",
+            status="processed",
+            deduplicated=False,
+            chunks_created=1,
+            events_created=0,
+        )
+
+    fake_llm = MagicMock()
+    fake_llm.enabled = True
+    fake_llm.extract_recipe_structured.return_value = {
+        "title": "QA Lemon Herb Roasted Chicken",
+        "description": "Crispy roasted chicken thighs with lemon and rosemary.",
+        "prep_time": "15 minutes",
+        "cook_time": "45 minutes",
+        "servings": "4",
+        "ingredients": ["4 chicken thighs", "2 lemons", "3 tbsp olive oil", "4 cloves garlic"],
+        "instructions": ["Preheat oven to 425 F.", "Roast chicken for 45 minutes."],
+        "tags": ["chicken", "dinner"],
+    }
+
+    fake_storage = MagicMock()
+    fake_storage.enabled = True
+    fake_storage.upload_file_path.return_value = ("family-docs", "dev/recipes/scan_4092.pdf")
+
+    with (
+        patch(
+            "app.services.capture_router.classify_capture_input",
+            return_value=ClassificationResult(domain="kitchen", confidence=0.99, method="llm"),
+        ),
+        patch(
+            "app.services.kitchen_recipes._extract_file_from_path",
+            return_value=("QA Lemon Herb Roasted Chicken\nIngredients:\n- 4 chicken thighs", False, 1),
+        ),
+        patch("app.services.kitchen_recipes.LLMClient", return_value=fake_llm),
+        patch("app.services.kitchen_recipes.get_storage", return_value=fake_storage),
+        patch("app.services.kitchen_recipes.ingest_content", side_effect=fake_ingest_content),
+    ):
+        outcome = dispatch_capture(
+            owner_user="Brett",
+            visibility="household",
+            attachments=[{"file_path": pdf, "filename": "scan_4092.pdf", "content_type": "application/pdf"}],
+            cleanup_attachments=True,
+        )
+
+    assert outcome.domain == "kitchen"
+    assert outcome.title == "QA Lemon Herb Roasted Chicken"
+    assert outcome.extra["ingredients_count"] == 4
+    assert outcome.extra["structured_recipe"] is True
+    assert f"/kitchen?tab=recipes&recipe={recipe_doc_id}" in outcome.chat_markdown
+    assert not pdf.exists()
+
+    assert len(saved_calls) == 1
+    saved = saved_calls[0]
+    assert saved["domain"] == "kitchen"
+    assert saved["category"] == "recipe"
+    assert saved["title"] == "QA Lemon Herb Roasted Chicken"
+    assert saved["s3_key"] == "dev/recipes/scan_4092.pdf"
+    assert saved["metadata"]["recipe"]["prep_time"] == "15 minutes"
+    assert len(saved["metadata"]["recipe"]["ingredients"]) == 4
+    assert len(saved["metadata"]["recipe"]["instructions"]) == 2
+
+
+

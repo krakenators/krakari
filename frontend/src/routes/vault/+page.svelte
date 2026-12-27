@@ -14,11 +14,13 @@
 		Inbox,
 		Layers,
 		Loader2,
+		Lock,
 		Mail,
 		MapPin,
 		PawPrint,
 		RefreshCw,
 		Search,
+		Shield,
 		Sparkles,
 		Star,
 		Trash2,
@@ -54,7 +56,9 @@
 
 	$effect(() => {
 		const t = page.url.searchParams.get('tab');
-		if (t === 'timeline' || t === 'library' || t === 'contexts' || t === 'inbox') {
+		if (t === 'documents') {
+			activeTab = 'library';
+		} else if (t === 'timeline' || t === 'library' || t === 'contexts' || t === 'inbox') {
 			activeTab = t;
 		}
 		const docId = page.url.searchParams.get('doc');
@@ -467,6 +471,17 @@
 									</span>
 									<span>·</span>
 									<span class="capitalize">{ev.category}</span>
+									{#if ev.visibility === 'private'}
+										<span class="inline-flex items-center gap-0.5 rounded-full bg-stone-200/80 px-2 py-0.5 text-[10px] font-semibold text-stone-700 dark:bg-stone-800 dark:text-stone-300">
+											<Lock class="h-2.5 w-2.5" />
+											<span>Private</span>
+										</span>
+									{:else if ev.visibility && ev.visibility !== 'household'}
+										<span class="inline-flex items-center gap-0.5 rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-semibold capitalize text-violet-900 dark:bg-violet-500/20 dark:text-violet-300">
+											<Shield class="h-2.5 w-2.5" />
+											<span>{ev.visibility}</span>
+										</span>
+									{/if}
 									{#each (ev.entities || []).slice(0, 3) as ename (ename)}
 										<span class="rounded-full bg-stone-100 px-2 py-0.2 text-[10px] text-stone-700 dark:bg-stone-800 dark:text-stone-300">
 											{ename}
@@ -509,8 +524,21 @@
 						>
 							<div class="space-y-1">
 								<div class="flex items-center justify-between gap-2 text-[11px] text-stone-500">
-									<span class="capitalize">{doc.category || 'general'}</span>
-									<span>{formatShortDate(doc.doc_date || doc.ingested_at)}</span>
+									<div class="flex flex-wrap items-center gap-1.5">
+										<span class="capitalize">{doc.category || 'general'}</span>
+										{#if doc.visibility === 'private'}
+											<span class="inline-flex items-center gap-0.5 rounded-full bg-stone-200/80 px-2 py-0.5 text-[10px] font-semibold text-stone-700 dark:bg-stone-800 dark:text-stone-300">
+												<Lock class="h-2.5 w-2.5" />
+												<span>Private</span>
+											</span>
+										{:else if doc.visibility && doc.visibility !== 'household'}
+											<span class="inline-flex items-center gap-0.5 rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-semibold capitalize text-violet-900 dark:bg-violet-500/20 dark:text-violet-300">
+												<Shield class="h-2.5 w-2.5" />
+												<span>{doc.visibility}</span>
+											</span>
+										{/if}
+									</div>
+									<span class="shrink-0">{formatShortDate(doc.doc_date || doc.ingested_at)}</span>
 								</div>
 								<div class="line-clamp-1 text-sm font-semibold text-stone-900 dark:text-stone-100">
 									{doc.title || 'Untitled document'}

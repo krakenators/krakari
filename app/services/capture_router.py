@@ -34,22 +34,8 @@ from app.schemas import NoteIngestRequest
 logger = logging.getLogger(__name__)
 
 
-# Core document-backed domains (specialized domains like `kitchen_deals` register in their own module).
-_KITCHEN_RECIPE_SPEC = CaptureDomainSpec(
-    domain="kitchen",
-    label="Kitchen Recipe",
-    description=(
-        "A recipe card, cookbook page photo, recipe screenshot, or cooking instructions with "
-        "an ingredients list and preparation steps."
-    ),
-    policy_domain="kitchen",
-    default_category="recipe",
-    classifier_rules=(
-        "Cookbook pages, recipe cards, or cooking instructions with ingredients & directions -> `kitchen`.",
-    ),
-    chat_cta_markdown="[Open Recipes →](/kitchen?tab=recipes)",
-)
-
+# Fallback household domain (specialized domains like `kitchen_deals` and `kitchen`
+# register themselves inside their own modules via `app.services.bootstrap`).
 _HOUSEHOLD_DEFAULT_SPEC = CaptureDomainSpec(
     domain="household",
     label="Household Record",
@@ -325,10 +311,8 @@ def handle_document_capture(ctx: CaptureContext) -> CaptureOutcome:
 
 
 def register_core_capture_domains(*, include_household_fallback: bool = True) -> None:
-    """Register the default document handler and core document-backed domain specs."""
+    """Register the generic document handler and default `household` fallback spec."""
     capture_domain_registry.set_default_handler(handle_document_capture)
-    if capture_domain_registry.get(_KITCHEN_RECIPE_SPEC.domain) is None:
-        capture_domain_registry.register(_KITCHEN_RECIPE_SPEC)
     if include_household_fallback and capture_domain_registry.get(_HOUSEHOLD_DEFAULT_SPEC.domain) is None:
         capture_domain_registry.register(_HOUSEHOLD_DEFAULT_SPEC)
 
