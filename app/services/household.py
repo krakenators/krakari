@@ -16,6 +16,7 @@ from typing import Any
 
 from app.config import get_settings
 from app.db import get_conn, is_pool_initialized
+from app.registries import capture_domain_registry
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,7 @@ def resolve_domain_visibility(
       `finance` email arriving in a `household`-scoped shared inbox down to `'parents'`).
     """
     norm_dom = normalize_domain(domain, "household")
-    policy_dom = "kitchen" if norm_dom == "kitchen_deals" else norm_dom
+    policy_dom = capture_domain_registry.policy_domain_for(norm_dom)
     req_vis = normalize_circle(requested_visibility, "household")
     if req_vis == "private":
         return "private"

@@ -388,3 +388,53 @@ def test_route_headless_capture_routes_circular_deals_recipes_and_clamps_domain_
     assert fin_calls[0].visibility == "parents"
 
 
+def test_custom_capture_domain_plugin_registers_classifier_and_handler_with_zero_core_edits():
+    import re
+    from app.registries import CaptureContext, CaptureDomainSpec, CaptureOutcome, capture_domain_registry
+    from app.services.input_classifier import classify_capture_input
+    from app.services.smart_capture import route_headless_capture
+
+    handled: list[CaptureContext] = []
+
+    def fake_warranty_handler(ctx: CaptureContext) -> CaptureOutcome:
+        handled.append(ctx)
+        return CaptureOutcome(
+            domain=ctx.domain,
+            visibility=ctx.visibility,
+            document_id="warranty-doc-99",
+            title="Warranty Registered",
+            extra={"warranty_registered": True},
+        )
+
+    spec = CaptureDomainSpec(
+        domain="warranties_custom",
+        label="Product Warranties",
+        description="Extended warranty certificates and registration confirmations.",
+        policy_domain="household",
+        keyword_pattern=re.compile(r"\bextended\s+warranty\s+certificate\b", re.IGNORECASE),
+        keyword_reason="Matched warranty certificate keyword",
+        handler=fake_warranty_handler,
+    )
+    capture_domain_registry.register(spec)
+    try:
+        cls = classify_capture_input(title="Extended Warranty Certificate — Bosch Dishwasher")
+        assert cls.domain == "warranties_custom"
+        assert cls.method == "keyword"
+
+        res = route_headless_capture(
+            owner_user="Brett",
+            visibility="household",
+            title="Extended Warranty Certificate — Bosch Dishwasher",
+            text="Your 5-year extended warranty certificate is active.",
+            external_source="gmail",
+            external_id="gmail:m_warr",
+        )
+        assert res["ok"] is True
+        assert res["domain"] == "warranties_custom"
+        assert res["document_id"] == "warranty-doc-99"
+        assert res["warranty_registered"] is True
+        assert len(handled) == 1
+    finally:
+        capture_domain_registry.unregister("warranties_custom")
+
+

@@ -1,14 +1,19 @@
-"""Non-blocking async Smart Capture queue & worker job (`job_type = "smart_capture"`).
+"""Non-blocking async Smart Capture queue & unified registry-driven domain router.
 
 Enqueues multi-file chat uploads (store circulars, cookbook photos, receipts, PDFs)
 into Garage S3 / BlobStore + Postgres `ingest_jobs` in < 300ms so the UI never blocks.
-`krakari-worker` classifies and extracts in the background, updating both the
-top-bar Activity Pill progress and the chat thread's assistant message in place.
+
+Both interactive OmniComposer uploads (`process_smart_capture`) and headless pipes
+such as Gmail sync (`route_headless_capture`) share ONE generic `dispatch_capture()`
+pipeline backed by `capture_domain_registry` (`app/registries.py`). Adding a future
+workspace (`health`, `finance`, `research`) requires registering one `CaptureDomainSpec`
+— zero `if/elif` changes here or in `input_classifier.py` / `gmail_sync.py`.
 """
 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import tempfile
@@ -20,10 +25,15 @@ from uuid import UUID, uuid4
 
 from app.config import get_settings
 from app.db import get_conn
+from app.registries import CaptureContext, CaptureOutcome, capture_domain_registry
 from app.schemas import IngestResponse, NoteIngestRequest
 from app.services.household import normalize_circle, resolve_domain_visibility
 from app.services.ingest import enqueue_ingest_job, ingest_file_from_path, ingest_note, update_document_progress
-from app.services.input_classifier import ClassificationResult, classify_capture_input
+from app.services.input_classifier import (
+    ClassificationResult,
+    classify_capture_input,
+    ensure_builtin_capture_domains,
+)
 from app.storage import get_storage
 
 logger = logging.getLogger(__name__)
@@ -88,7 +98,6 @@ def enqueue_smart_capture(
         "You can keep using Krakari; this message will update automatically when ready."
     )
 
-    # Create user + placeholder assistant messages first so we can link assistant_message_id to the job
     user_meta: dict[str, Any] = {"batch_id": batch_id}
     if resolved_vis != "household":
         user_meta["visibility"] = resolved_vis
@@ -122,8 +131,6 @@ def enqueue_smart_capture(
         ).fetchone()
         assistant_msg_id = str(assistant_row["id"])
 
-        # Create tracking document row in `smart_capture` domain (excluded from household Timeline/Library/RAG
-        # but visible in the top-bar Upload Activity Pill and kept for review)
         job_payload = {
             "batch_id": batch_id,
             "thread_id": str(thread_id),
@@ -238,325 +245,6 @@ def _update_chat_assistant_message(
         conn.commit()
 
 
-def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
-    """Worker handler for `job_type='smart_capture'`: classify & route staged uploads."""
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT id, title, metadata FROM documents WHERE id = %s::uuid",
-            (str(tracking_doc_id),),
-        ).fetchone()
-    if not row:
-        raise ValueError(f"Smart capture tracking document {tracking_doc_id} not found")
-
-    meta = row.get("metadata") or {}
-    payload = meta.get("smart_capture")
-    if not isinstance(payload, dict):
-        raise ValueError(f"Document {tracking_doc_id} missing smart_capture payload")
-
-    staged_files: list[dict[str, Any]] = payload.get("staged_files") or []
-    assistant_msg_id = str(payload.get("assistant_message_id") or "")
-    thread_id = str(payload.get("thread_id") or "")
-    owner_user = str(payload.get("owner_user") or get_settings().default_user)
-    user_circles = payload.get("user_circles") or ["household"]
-    visibility = str(payload.get("visibility") or "household")
-    clean_text = str(payload.get("text") or "").strip()
-    caption = payload.get("caption")
-    title = payload.get("title")
-    category = payload.get("category")
-    entities = payload.get("entities") or None
-    doc_date = datetime.fromisoformat(payload["doc_date"]) if payload.get("doc_date") else None
-    explicit_domain = str(payload.get("explicit_domain") or "household")
-
-    storage = get_storage()
-    tmp_paths: list[Path] = []
-    local_attachments: list[dict[str, Any]] = []
-
-    update_document_progress(
-        tracking_doc_id,
-        "classifying",
-        {"message": f"Classifying {len(staged_files)} uploaded file(s)…", "percent": 20},
-        status="processing",
-    )
-
-    try:
-        for sf in staged_files:
-            suffix = Path(sf["filename"]).suffix or ".bin"
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp_path = Path(tmp.name)
-            tmp_paths.append(tmp_path)
-            storage.download_to_path(sf["bucket"], sf["s3_key"], tmp_path)
-            local_attachments.append({**sf, "file_path": tmp_path})
-
-        classification = classify_capture_input(
-            explicit_domain=explicit_domain,
-            category=category,
-            visibility=visibility,
-            title=title,
-            caption=caption,
-            text=clean_text,
-            attachments=local_attachments,
-        )
-
-        # Route 1: Store Circular / Weekly Deals -> isolated `kitchen_deals`
-        if classification.domain == "kitchen_deals":
-            from app.services.kitchen_deals import ingest_circular_deals
-
-            deals_vis = resolve_domain_visibility("kitchen_deals", visibility)
-
-            update_document_progress(
-                tracking_doc_id,
-                "extracting",
-                {"message": "Detected store circular — extracting deals…", "percent": 50},
-                status="processing",
-            )
-            upload_tuples = [
-                (
-                    str(att["filename"]),
-                    Path(att["file_path"]).read_bytes(),
-                    str(att.get("content_type") or "application/octet-stream"),
-                )
-                for att in local_attachments[:6]
-            ]
-            def _circular_progress(stage: str, detail: dict[str, Any]) -> None:
-                pct = detail.get("percent")
-                if pct is None and stage == "ocr":
-                    done = int(detail.get("done") or 0)
-                    total = max(1, int(detail.get("total") or 1))
-                    pct = 45 + int(40 * (done / total))
-                elif pct is None:
-                    pct = 40
-                msg = detail.get("message") or "Processing store circular…"
-                update_document_progress(
-                    tracking_doc_id,
-                    stage,
-                    {**detail, "message": f"Store circular: {msg}", "percent": min(95, int(pct))},
-                    status="processing",
-                )
-
-            circular_res = ingest_circular_deals(
-                files=upload_tuples or None,
-                raw_text="\n".join(p for p in (caption, clean_text) if p) or None,
-                visibility=deals_vis,
-                current_user=owner_user,
-                user_circles=user_circles,
-                notify_matches=True,
-                progress_cb=_circular_progress,
-            )
-            store_name = circular_res["store"]
-            deal_count = circular_res["imported_count"]
-            valid_until = circular_res["valid_until"]
-            all_expired = bool(circular_res.get("all_expired"))
-            matches = circular_res.get("matches") or []
-            deals_preview = circular_res.get("deals") or []
-
-            expiry_note = (
-                f"Note: printed dates ended **{valid_until}** — enable **Show expired** in Kitchen Deals to view them"
-                if all_expired
-                else f"auto-expires after **{valid_until}**, kept strictly out of main household records"
-            )
-            prefix = "Detected **Store Circular / Weekly Deals** — e" if classification.method == "llm" else "E"
-            lines = [
-                f"{prefix}xtracted **{deal_count} deal{'s' if deal_count != 1 else ''}** from **{store_name}** ({expiry_note})."
-            ]
-            if matches:
-                lines.append("\n**Matches your shopping lists & low pantry items:**")
-                for m in matches[:6]:
-                    price = f" ({m['sale_price']})" if m.get("sale_price") else ""
-                    reason = ", ".join(m.get("matched_reasons") or [])
-                    lines.append(f"- **{m['item_name']}**{price} — {reason}")
-            if deals_preview:
-                lines.append("\n**Highlights:**")
-                for d in deals_preview[:6]:
-                    price = f" — {d['sale_price']}" if d.get("sale_price") else ""
-                    lines.append(f"- {d['item_name']}{price}")
-            lines.append("\n[Open Deals & Meal Plan →](/kitchen?tab=deals)")
-
-            if assistant_msg_id:
-                _update_chat_assistant_message(
-                    assistant_msg_id,
-                    content="\n".join(lines),
-                    tool_calls=["smart_capture", "ingest_circular_deals"],
-                    metadata={
-                        "domain": "kitchen_deals",
-                        "smart_capture_status": "done",
-                        "store": store_name,
-                        "imported_count": deal_count,
-                        "match_count": len(matches),
-                        "all_expired": all_expired,
-                    },
-                    thread_id=thread_id,
-                    new_thread_title=f"{store_name} Weekly Deals",
-                )
-
-            final_title = f"{store_name} Circular ({deal_count} deals)"
-            with get_conn() as conn:
-                conn.execute(
-                    """
-                    UPDATE documents
-                    SET title = %s,
-                        summary = %s,
-                        status = 'processed',
-                        progress_stage = 'done',
-                        progress_detail = %s::jsonb,
-                        updated_at = now()
-                    WHERE id = %s::uuid
-                    """,
-                    (
-                        final_title,
-                        f"Extracted {deal_count} deals from {store_name} (valid until {valid_until})",
-                        json.dumps({"message": f"Extracted {deal_count} deals from {store_name}", "percent": 100}),
-                        str(tracking_doc_id),
-                    ),
-                )
-                conn.commit()
-
-            return IngestResponse(
-                document_id=UUID(str(tracking_doc_id)),
-                title=final_title,
-                summary=f"Extracted {deal_count} deals from {store_name}",
-                category="kitchen_deals",
-                chunks_created=0,
-                events_created=0,
-                status="processed",
-            )
-
-        # Route 2: Kitchen Recipe (`kitchen`) or Standard Household / Future Domain Record
-        target_domain = classification.domain or "household"
-        resolved_vis = resolve_domain_visibility(target_domain, visibility)
-        effective_category = "recipe" if target_domain == "kitchen" and not category else category
-        update_document_progress(
-            tracking_doc_id,
-            "extracting",
-            {
-                "message": (
-                    f"Detected recipe — importing {len(local_attachments)} file(s) into Recipes…"
-                    if target_domain == "kitchen"
-                    else f"Indexing {len(local_attachments)} file(s) into Household Library…"
-                ),
-                "percent": 45,
-            },
-            status="processing",
-        )
-
-        captures: list[dict[str, Any]] = []
-        total_chunks = 0
-        total_events = 0
-        for idx, att in enumerate(local_attachments):
-            res = ingest_file_from_path(
-                file_path=Path(att["file_path"]),
-                filename=str(att["filename"]),
-                content_type=att.get("content_type"),
-                content_hash=att.get("content_hash"),
-                size_bytes=att.get("size_bytes"),
-                title=title if len(local_attachments) == 1 else None,
-                caption=caption or clean_text or None,
-                category=effective_category,
-                entities=entities,
-                doc_date=doc_date,
-                ingested_by=owner_user,
-                owner_user=owner_user,
-                visibility=resolved_vis,
-                domain=target_domain,
-                cleanup_file=False,
-                user_circles=user_circles,
-            )
-            total_chunks += res.chunks_created
-            total_events += res.events_created
-            captures.append(
-                {
-                    "document_id": str(res.document_id),
-                    "title": res.title,
-                    "summary": res.summary,
-                    "category": res.category,
-                    "domain": target_domain,
-                    "status": res.status,
-                    "chunks_created": res.chunks_created,
-                    "events_created": res.events_created,
-                    "filename": att["filename"],
-                }
-            )
-            pct = 45 + int(50 * ((idx + 1) / max(1, len(local_attachments))))
-            update_document_progress(
-                tracking_doc_id,
-                "extracting",
-                {"message": f"Processed {idx + 1}/{len(local_attachments)} files…", "percent": pct},
-                status="processing",
-            )
-
-        if target_domain == "kitchen":
-            summary_text = (
-                f"Detected **Kitchen Recipe** — saved **{len(captures)} file{'s' if len(captures) != 1 else ''}** "
-                "into your isolated Recipes Vault.\n\n[Open Recipes →](/kitchen?tab=recipes)"
-            )
-        else:
-            titles_list = ", ".join(f"**{c['title']}**" for c in captures[:4])
-            summary_text = (
-                f"Saved and indexed **{len(captures)} file{'s' if len(captures) != 1 else ''}**: {titles_list}"
-                + (f" ({total_events} timeline event{'s' if total_events != 1 else ''} extracted)." if total_events else ".")
-            )
-
-        if assistant_msg_id:
-            _update_chat_assistant_message(
-                assistant_msg_id,
-                content=summary_text,
-                tool_calls=["smart_capture", "ingest_file"],
-                metadata={
-                    "domain": target_domain,
-                    "smart_capture_status": "done",
-                    "captures": captures,
-                },
-                thread_id=thread_id,
-                new_thread_title=captures[0]["title"] if captures else None,
-            )
-
-        done_title = captures[0]["title"] if len(captures) == 1 else f"Saved {len(captures)} files"
-        with get_conn() as conn:
-            conn.execute(
-                """
-                UPDATE documents
-                SET title = %s,
-                    summary = %s,
-                    status = 'processed',
-                    progress_stage = 'done',
-                    progress_detail = %s::jsonb,
-                    updated_at = now()
-                WHERE id = %s::uuid
-                """,
-                (
-                    done_title,
-                    summary_text[:240],
-                    json.dumps({"message": f"Completed {len(captures)} file(s)", "percent": 100}),
-                    str(tracking_doc_id),
-                ),
-            )
-            conn.commit()
-
-        return IngestResponse(
-            document_id=UUID(str(tracking_doc_id)),
-            title=done_title,
-            summary=summary_text[:240],
-            category=target_domain,
-            chunks_created=total_chunks,
-            events_created=total_events,
-            status="processed",
-        )
-    except Exception as exc:
-        if assistant_msg_id:
-            try:
-                _update_chat_assistant_message(
-                    assistant_msg_id,
-                    content=f"Background processing failed: {str(exc)[:300]}",
-                    tool_calls=["smart_capture"],
-                    metadata={"smart_capture_status": "failed", "error": str(exc)[:300]},
-                )
-            except Exception:
-                pass
-        raise
-    finally:
-        for p in tmp_paths:
-            p.unlink(missing_ok=True)
-
-
 def _record_headless_deals_receipt(
     *,
     title: str,
@@ -612,6 +300,607 @@ def _record_headless_deals_receipt(
         return None
 
 
+# ---------------------------------------------------------------------------
+# Registered Capture Domain Handlers (`capture_domain_registry`)
+# ---------------------------------------------------------------------------
+
+
+def _handle_kitchen_deals_capture(ctx: CaptureContext) -> CaptureOutcome:
+    """Domain handler for `kitchen_deals`: extract auto-expiring store deals & match alerts."""
+    from app.services.kitchen_deals import ingest_circular_deals
+
+    if ctx.progress_cb:
+        ctx.progress_cb("extracting", {"message": "Detected store circular — extracting deals…", "percent": 50})
+
+    upload_tuples: list[tuple[str, bytes, str]] = []
+    try:
+        for att in ctx.attachments[:6]:
+            fp = Path(att["file_path"])
+            if fp.is_file():
+                upload_tuples.append(
+                    (
+                        str(att.get("filename") or fp.name),
+                        fp.read_bytes(),
+                        str(att.get("content_type") or "application/octet-stream"),
+                    )
+                )
+
+        def _deals_progress(stage: str, detail: dict[str, Any]) -> None:
+            if not ctx.progress_cb:
+                return
+            pct = detail.get("percent")
+            if pct is None and stage == "ocr":
+                done = int(detail.get("done") or 0)
+                total = max(1, int(detail.get("total") or 1))
+                pct = 45 + int(40 * (done / total))
+            elif pct is None:
+                pct = 40
+            msg = detail.get("message") or "Processing store circular…"
+            ctx.progress_cb(stage, {**detail, "message": f"Store circular: {msg}", "percent": min(95, int(pct))})
+
+        circular_res = ingest_circular_deals(
+            files=upload_tuples or None,
+            raw_text="\n\n".join(p for p in (ctx.caption, ctx.text) if p) or None,
+            visibility=ctx.visibility,
+            current_user=ctx.owner_user,
+            user_circles=ctx.user_circles,
+            notify_matches=ctx.notify_deal_matches,
+            progress_cb=_deals_progress if ctx.progress_cb else None,
+        )
+    finally:
+        if ctx.cleanup_attachments:
+            for att in ctx.attachments:
+                fp_raw = att.get("file_path")
+                if fp_raw:
+                    try:
+                        Path(fp_raw).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+    store_name = str(circular_res.get("store") or "Store")
+    deal_count = int(circular_res.get("imported_count") or 0)
+    valid_until = str(circular_res.get("valid_until") or "")
+    all_expired = bool(circular_res.get("all_expired"))
+    matches = list(circular_res.get("matches") or [])
+    deals_preview = list(circular_res.get("deals") or [])
+
+    expiry_note = (
+        f"Note: printed dates ended **{valid_until}** — enable **Show expired** in Kitchen Deals to view them"
+        if all_expired
+        else f"auto-expires after **{valid_until}**, kept strictly out of main household records"
+    )
+    is_llm = getattr(ctx.classification, "method", None) == "llm"
+    prefix = "Detected **Store Circular / Weekly Deals** — e" if is_llm else "E"
+    lines = [
+        f"{prefix}xtracted **{deal_count} deal{'s' if deal_count != 1 else ''}** from **{store_name}** ({expiry_note})."
+    ]
+    if matches:
+        lines.append("\n**Matches your shopping lists & low pantry items:**")
+        for m in matches[:6]:
+            price = f" ({m['sale_price']})" if m.get("sale_price") else ""
+            reason = ", ".join(m.get("matched_reasons") or [])
+            lines.append(f"- **{m['item_name']}**{price} — {reason}")
+    if deals_preview:
+        lines.append("\n**Highlights:**")
+        for d in deals_preview[:6]:
+            price = f" — {d['sale_price']}" if d.get("sale_price") else ""
+            lines.append(f"- {d['item_name']}{price}")
+    spec = capture_domain_registry.get("kitchen_deals")
+    if spec and spec.chat_cta_markdown:
+        lines.append(f"\n{spec.chat_cta_markdown}")
+
+    final_title = f"{store_name} Circular ({deal_count} deals)"
+    summary = f"Extracted {deal_count} deals from {store_name}" + (f" (valid until {valid_until})" if valid_until else "")
+    receipt_id = _record_headless_deals_receipt(
+        title=final_title,
+        summary=summary,
+        owner_user=ctx.owner_user,
+        visibility=ctx.visibility,
+        external_source=ctx.external_source,
+        external_id=ctx.external_id,
+        external_url=ctx.external_url,
+        metadata={
+            "store": store_name,
+            "imported_count": deal_count,
+            "valid_until": valid_until,
+            "match_count": len(matches),
+            "classification_method": getattr(ctx.classification, "method", "unknown"),
+        },
+    )
+    return CaptureOutcome(
+        domain="kitchen_deals",
+        visibility=ctx.visibility,
+        document_id=receipt_id,
+        title=final_title,
+        summary=summary,
+        category="kitchen_deals",
+        attachments_queued=len(upload_tuples),
+        chat_markdown="\n".join(lines),
+        chat_tool_calls=["smart_capture", "ingest_circular_deals"],
+        chat_metadata={
+            "domain": "kitchen_deals",
+            "smart_capture_status": "done",
+            "store": store_name,
+            "imported_count": deal_count,
+            "match_count": len(matches),
+            "all_expired": all_expired,
+        },
+        thread_title=f"{store_name} Weekly Deals",
+        extra={
+            "deals_imported": deal_count,
+            "store": store_name,
+            "match_count": len(matches),
+            "all_expired": all_expired,
+        },
+    )
+
+
+def _invoke_note_ingester(
+    fn: Callable[..., Any],
+    req: NoteIngestRequest,
+    user_circles: list[str] | None,
+) -> Any:
+    """Invoke `ingest_note` with `user_circles` when supported (safe for 1-arg test doubles)."""
+    try:
+        sig = inspect.signature(fn)
+        if "user_circles" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            return fn(req, user_circles=user_circles)
+    except (TypeError, ValueError):
+        pass
+    return fn(req)
+
+
+def _serialize_capture_result(res: Any, *, fallback_title: str, fallback_category: str | None, domain: str, filename: str | None = None) -> dict[str, Any]:
+    if hasattr(res, "model_dump"):
+        data = res.model_dump(mode="json")
+        if filename:
+            data.setdefault("filename", filename)
+        return data
+    out: dict[str, Any] = {
+        "document_id": str(getattr(res, "document_id", "") or "") or None,
+        "title": getattr(res, "title", None) or fallback_title,
+        "summary": getattr(res, "summary", None),
+        "category": getattr(res, "category", None) or fallback_category,
+        "domain": domain,
+        "status": getattr(res, "status", "processed"),
+        "deduplicated": bool(getattr(res, "deduplicated", False)),
+        "chunks_created": int(getattr(res, "chunks_created", 0) or 0),
+        "events_created": int(getattr(res, "events_created", 0) or 0),
+    }
+    if filename:
+        out["filename"] = filename
+    return out
+
+
+def _handle_document_capture(ctx: CaptureContext) -> CaptureOutcome:
+    """Generic default handler for document/attachment domains (`household`, `kitchen`, `health`, `finance`, ...)."""
+    spec = capture_domain_registry.get(ctx.domain)
+    effective_category = ctx.category or (spec.default_category if spec else None)
+    run_note = ctx.note_ingester or ingest_note
+    run_file = ctx.file_ingester or ingest_file_from_path
+    domain_label = spec.label if spec else ctx.domain
+
+    if ctx.progress_cb:
+        n_files = len(ctx.attachments)
+        ctx.progress_cb(
+            "extracting",
+            {"message": f"Indexing {n_files or 1} item(s) into {domain_label}…", "percent": 45},
+        )
+
+    doc_id: str | None = None
+    parent_uuid: UUID | None = None
+    captures: list[dict[str, Any]] = []
+    total_chunks = 0
+    total_events = 0
+
+    # When no attachments are present OR when an external headless pipe supplies a parent email/note body,
+    # ingest the parent note first so attachments link cleanly via `parent_document_id`.
+    should_ingest_note = bool(ctx.text.strip()) and (not ctx.attachments or bool(ctx.external_source))
+    if should_ingest_note:
+        note_res = _invoke_note_ingester(
+            run_note,
+            NoteIngestRequest(
+                title=ctx.title,
+                text=ctx.text.strip(),
+                doc_date=ctx.doc_date,
+                ingested_by=ctx.owner_user,
+                category=effective_category,
+                entities=list(ctx.entities or []),
+                tags=list(ctx.tags or []),
+                metadata=dict(ctx.note_metadata or {}),
+                visibility=ctx.visibility,  # type: ignore[arg-type]
+                domain=ctx.domain,  # type: ignore[arg-type]
+                owner_user=ctx.owner_user,
+                external_source=ctx.external_source,
+                external_id=ctx.external_id,
+                external_url=ctx.external_url,
+            ),
+            ctx.user_circles,
+        )
+        doc_id = str(getattr(note_res, "document_id", "") or "") or None
+        total_chunks += int(getattr(note_res, "chunks_created", 0) or 0)
+        total_events += int(getattr(note_res, "events_created", 0) or 0)
+        if doc_id:
+            try:
+                parent_uuid = UUID(doc_id)
+            except ValueError:
+                parent_uuid = None
+        if not ctx.attachments:
+            captures.append(
+                _serialize_capture_result(
+                    note_res,
+                    fallback_title=ctx.title or "your note",
+                    fallback_category=effective_category,
+                    domain=ctx.domain,
+                )
+            )
+
+    attachments_queued = 0
+    is_multi = len(ctx.attachments) > 1
+    for idx, att in enumerate(ctx.attachments):
+        fp = Path(att["file_path"])
+        filename = str(att.get("filename") or fp.name)[:180]
+        mime = str(att.get("content_type") or "application/octet-stream").lower()
+        is_image = mime.startswith("image/")
+        size_bytes = int(att.get("size_bytes") or (fp.stat().st_size if fp.is_file() else 0))
+        if att.get("title"):
+            att_title: str | None = str(att["title"])
+        elif not should_ingest_note and not is_multi:
+            att_title = ctx.title or (ctx.text if (ctx.text and not is_image) else None)
+        else:
+            att_title = None
+        if att.get("caption"):
+            att_caption: str | None = str(att["caption"])
+        elif not should_ingest_note:
+            att_caption = (ctx.caption or ctx.text or None) if is_multi else (ctx.caption or (ctx.text if (ctx.text and is_image) else None))
+        else:
+            att_caption = ctx.caption or None
+        att_ext_id = f"{ctx.external_id}:att:{idx}" if ctx.external_id else None
+        try:
+            f_res = run_file(
+                file_path=fp,
+                filename=filename,
+                content_type=mime,
+                content_hash=att.get("content_hash"),
+                size_bytes=size_bytes,
+                ingested_by=ctx.owner_user,
+                title=att_title,
+                caption=att_caption,
+                category=effective_category,
+                entities=ctx.entities,
+                doc_date=ctx.doc_date,
+                visibility=ctx.visibility,
+                domain=ctx.domain,
+                owner_user=ctx.owner_user,
+                external_source=ctx.external_source,
+                external_id=att_ext_id,
+                external_url=ctx.external_url,
+                parent_document_id=parent_uuid,
+                priority=ctx.priority,
+                cleanup_file=ctx.cleanup_attachments,
+                user_circles=ctx.user_circles,
+            )
+            attachments_queued += 1
+            f_doc_id = str(getattr(f_res, "document_id", "") or "") or None
+            if not doc_id and f_doc_id:
+                doc_id = f_doc_id
+            total_chunks += int(getattr(f_res, "chunks_created", 0) or 0)
+            total_events += int(getattr(f_res, "events_created", 0) or 0)
+            captures.append(
+                _serialize_capture_result(
+                    f_res,
+                    fallback_title=filename,
+                    fallback_category=effective_category,
+                    domain=ctx.domain,
+                    filename=filename,
+                )
+            )
+            if ctx.progress_cb:
+                pct = 45 + int(50 * ((idx + 1) / max(1, len(ctx.attachments))))
+                ctx.progress_cb(
+                    "extracting",
+                    {"message": f"Processed {idx + 1}/{len(ctx.attachments)} files…", "percent": pct},
+                )
+        except Exception:
+            logger.warning("Failed to ingest attachment %s for %s", filename, ctx.external_id or ctx.title, exc_info=True)
+            if ctx.cleanup_attachments:
+                try:
+                    fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    scope_note = (
+        " (private to you)"
+        if ctx.visibility == "private"
+        else (f" ({ctx.visibility} circle)" if ctx.visibility != "household" else "")
+    )
+    queued_count = sum(1 for c in captures if c.get("status") in ("queued", "processing"))
+    dedup_count = sum(1 for c in captures if c.get("deduplicated"))
+
+    if spec and spec.chat_cta_markdown and ctx.domain != "household":
+        summary_text = (
+            f"Detected **{spec.label}** — saved **{len(captures) or 1} "
+            f"file{'s' if len(captures) != 1 else ''}** into {spec.label}.\n\n{spec.chat_cta_markdown}"
+        )
+    elif len(captures) == 1 and not ctx.attachments:
+        only_title = captures[0].get("title") or "your note"
+        if dedup_count:
+            summary_text = f"**{only_title}** is already saved in Krakari."
+        else:
+            summary_text = f"Saved **{only_title}** to Krakari{scope_note}."
+    elif len(captures) == 1 and queued_count == 1:
+        only_title = captures[0].get("title") or (ctx.attachments[0].get("filename") if ctx.attachments else "file")
+        summary_text = (
+            f"Uploaded **{only_title}** to Garage — processing and indexing it in the background. "
+            "You can ask questions about it right here once it finishes."
+        )
+    elif len(captures) == 1 and dedup_count == 1:
+        only_title = captures[0].get("title") or "file"
+        summary_text = f"**{only_title}** is already saved in Krakari."
+    elif len(captures) > 1 and queued_count == len(captures):
+        summary_text = (
+            f"Uploaded **{len(captures)} files** to Garage — processing and indexing them in the background. "
+            "You can ask questions about them right here once they finish."
+        )
+    elif len(captures) > 1 and dedup_count == len(captures):
+        summary_text = f"All **{len(captures)} files** are already saved in Krakari."
+    elif len(captures) > 1 and queued_count > 0:
+        summary_text = (
+            f"Queued **{queued_count} of {len(captures)} files** for background processing"
+            f"{f' ({dedup_count} already saved)' if dedup_count else ''}{scope_note}."
+        )
+    else:
+        titles_list = ", ".join(f"**{c['title']}**" for c in captures[:4]) or f"**{ctx.title or 'Record'}**"
+        summary_text = (
+            f"Saved and indexed **{len(captures) or 1} file{'s' if len(captures) != 1 else ''}**: {titles_list}"
+            + (f" ({total_events} timeline event{'s' if total_events != 1 else ''} extracted)." if total_events else ".")
+        )
+
+    done_title = (
+        captures[0]["title"]
+        if len(captures) == 1
+        else (ctx.title or ctx.text or (f"{ctx.attachments[0]['filename']} (+{len(ctx.attachments) - 1} more)" if ctx.attachments else f"Saved {len(captures)} files"))
+    )
+    return CaptureOutcome(
+        domain=ctx.domain,
+        visibility=ctx.visibility,
+        document_id=doc_id,
+        title=str(done_title),
+        summary=summary_text[:240],
+        category=ctx.domain,
+        chunks_created=total_chunks,
+        events_created=total_events,
+        attachments_queued=attachments_queued,
+        captures=captures,
+        chat_markdown=summary_text,
+        chat_tool_calls=["smart_capture", "ingest_file"] if ctx.attachments else [],
+        chat_metadata={
+            "domain": ctx.domain,
+            "smart_capture_status": "done",
+            "captures": captures,
+        },
+        thread_title=str(done_title) if done_title else None,
+    )
+
+
+def _register_default_capture_handlers() -> None:
+    ensure_builtin_capture_domains()
+    capture_domain_registry.set_default_handler(_handle_document_capture)
+    capture_domain_registry.register_handler("kitchen_deals", _handle_kitchen_deals_capture)
+
+
+_register_default_capture_handlers()
+
+
+# ---------------------------------------------------------------------------
+# Unified Dispatcher (shared by OmniComposer worker & headless pipes)
+# ---------------------------------------------------------------------------
+
+
+def dispatch_capture(
+    *,
+    owner_user: str,
+    visibility: str = "household",
+    user_circles: list[str] | None = None,
+    explicit_domain: str | None = None,
+    category: str | None = None,
+    title: str | None = None,
+    caption: str | None = None,
+    text: str | None = None,
+    entities: list[str] | None = None,
+    tags: list[str] | None = None,
+    doc_date: datetime | None = None,
+    attachments: list[dict[str, Any]] | None = None,
+    external_source: str | None = None,
+    external_id: str | None = None,
+    external_url: str | None = None,
+    priority: int = 2,
+    cleanup_attachments: bool = True,
+    allow_text_classification: bool = False,
+    notify_deal_matches: bool = True,
+    note_metadata: dict[str, Any] | None = None,
+    progress_cb: Callable[[str, dict[str, Any]], None] | None = None,
+    note_ingester: Callable[..., Any] | None = None,
+    file_ingester: Callable[..., Any] | None = None,
+) -> CaptureOutcome:
+    """Classify, enforce Domain Access Policies, and dispatch through `capture_domain_registry`."""
+    _register_default_capture_handlers()
+    att_list = list(attachments or [])
+    clean_text = (text or "").strip()
+
+    classification: ClassificationResult = classify_capture_input(
+        explicit_domain=explicit_domain,
+        category=category,
+        visibility=visibility,
+        title=title,
+        caption=caption,
+        text=clean_text,
+        attachments=att_list,
+        allow_text_classification=allow_text_classification,
+    )
+    target_domain = (classification.domain or "household").strip().lower()
+    resolved_vis = resolve_domain_visibility(target_domain, visibility)
+
+    ctx = CaptureContext(
+        domain=target_domain,
+        visibility=resolved_vis,
+        owner_user=owner_user,
+        user_circles=user_circles,
+        classification=classification,
+        title=title,
+        caption=caption,
+        text=clean_text,
+        category=category,
+        entities=entities,
+        tags=list(tags or []),
+        doc_date=doc_date,
+        attachments=att_list,
+        external_source=external_source,
+        external_id=external_id,
+        external_url=external_url,
+        priority=priority,
+        cleanup_attachments=cleanup_attachments,
+        notify_deal_matches=notify_deal_matches,
+        note_metadata=dict(note_metadata or {}),
+        progress_cb=progress_cb,
+        note_ingester=note_ingester,
+        file_ingester=file_ingester,
+    )
+    outcome = capture_domain_registry.dispatch(target_domain, ctx)
+    outcome.extra.setdefault("classification", classification)
+    return outcome
+
+
+def process_smart_capture(tracking_doc_id: UUID | str) -> IngestResponse:
+    """Worker handler for `job_type='smart_capture'`: classify & route staged uploads via registry."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, title, metadata FROM documents WHERE id = %s::uuid",
+            (str(tracking_doc_id),),
+        ).fetchone()
+    if not row:
+        raise ValueError(f"Smart capture tracking document {tracking_doc_id} not found")
+
+    meta = row.get("metadata") or {}
+    payload = meta.get("smart_capture")
+    if not isinstance(payload, dict):
+        raise ValueError(f"Document {tracking_doc_id} missing smart_capture payload")
+
+    staged_files: list[dict[str, Any]] = payload.get("staged_files") or []
+    assistant_msg_id = str(payload.get("assistant_message_id") or "")
+    thread_id = str(payload.get("thread_id") or "")
+    owner_user = str(payload.get("owner_user") or get_settings().default_user)
+    user_circles = payload.get("user_circles") or ["household"]
+    visibility = str(payload.get("visibility") or "household")
+    clean_text = str(payload.get("text") or "").strip()
+    caption = payload.get("caption")
+    title = payload.get("title")
+    category = payload.get("category")
+    entities = payload.get("entities") or None
+    doc_date = datetime.fromisoformat(payload["doc_date"]) if payload.get("doc_date") else None
+    explicit_domain = str(payload.get("explicit_domain") or "household")
+
+    storage = get_storage()
+    tmp_paths: list[Path] = []
+    local_attachments: list[dict[str, Any]] = []
+
+    update_document_progress(
+        tracking_doc_id,
+        "classifying",
+        {"message": f"Classifying {len(staged_files)} uploaded file(s)…", "percent": 20},
+        status="processing",
+    )
+
+    def _progress(stage: str, detail: dict[str, Any]) -> None:
+        update_document_progress(tracking_doc_id, stage, detail, status="processing")
+
+    try:
+        for sf in staged_files:
+            suffix = Path(sf["filename"]).suffix or ".bin"
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp_path = Path(tmp.name)
+            tmp_paths.append(tmp_path)
+            storage.download_to_path(sf["bucket"], sf["s3_key"], tmp_path)
+            local_attachments.append({**sf, "file_path": tmp_path})
+
+        outcome = dispatch_capture(
+            owner_user=owner_user,
+            visibility=visibility,
+            user_circles=user_circles,
+            explicit_domain=explicit_domain,
+            category=category,
+            title=title,
+            caption=caption,
+            text=clean_text,
+            entities=entities,
+            doc_date=doc_date,
+            attachments=local_attachments,
+            priority=1,
+            cleanup_attachments=False,
+            allow_text_classification=False,
+            notify_deal_matches=True,
+            progress_cb=_progress,
+        )
+
+        if assistant_msg_id:
+            _update_chat_assistant_message(
+                assistant_msg_id,
+                content=outcome.chat_markdown,
+                tool_calls=outcome.chat_tool_calls or ["smart_capture"],
+                metadata=outcome.chat_metadata or {"domain": outcome.domain, "smart_capture_status": "done"},
+                thread_id=thread_id,
+                new_thread_title=outcome.thread_title,
+            )
+
+        with get_conn() as conn:
+            conn.execute(
+                """
+                UPDATE documents
+                SET title = %s,
+                    summary = %s,
+                    status = 'processed',
+                    progress_stage = 'done',
+                    progress_detail = %s::jsonb,
+                    updated_at = now()
+                WHERE id = %s::uuid
+                """,
+                (
+                    outcome.title,
+                    outcome.summary[:240],
+                    json.dumps({"message": outcome.title or "Completed", "percent": 100}),
+                    str(tracking_doc_id),
+                ),
+            )
+            conn.commit()
+
+        return IngestResponse(
+            document_id=UUID(str(tracking_doc_id)),
+            title=outcome.title,
+            summary=outcome.summary[:240],
+            category=outcome.category,
+            chunks_created=outcome.chunks_created,
+            events_created=outcome.events_created,
+            status="processed",
+        )
+    except Exception as exc:
+        if assistant_msg_id:
+            try:
+                _update_chat_assistant_message(
+                    assistant_msg_id,
+                    content=f"Background processing failed: {str(exc)[:300]}",
+                    tool_calls=["smart_capture"],
+                    metadata={"smart_capture_status": "failed", "error": str(exc)[:300]},
+                )
+            except Exception:
+                pass
+        raise
+    finally:
+        for p in tmp_paths:
+            p.unlink(missing_ok=True)
+
+
 def route_headless_capture(
     *,
     owner_user: str,
@@ -633,169 +922,34 @@ def route_headless_capture(
     note_ingester: Callable[..., Any] | None = None,
     file_ingester: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Shared headless Smart-Capture Router for non-chat pipes (Gmail sync, Drive, Share Sheet).
-
-    Classifies incoming content + attachments via `classify_capture_input()`, enforces configured
-    Domain Access Policies (`resolve_domain_visibility()`), and dispatches to the right workspace
-    (`kitchen_deals`, `kitchen` Recipes, `household`, or future `health`/`finance` domains)
-    without creating chat threads in the sidebar.
-    """
-    att_list = list(attachments or [])
-    clean_text = (text or "").strip()
-    run_note = note_ingester or ingest_note
-    run_file = file_ingester or ingest_file_from_path
-
-    classification: ClassificationResult = classify_capture_input(
+    """Headless entry point for non-chat pipes (Gmail sync, Drive, Share Sheet) via `dispatch_capture()`."""
+    outcome = dispatch_capture(
+        owner_user=owner_user,
+        visibility=visibility,
+        user_circles=user_circles,
         explicit_domain=explicit_domain,
         category=category,
-        visibility=visibility,
         title=title,
         caption=caption,
-        text=clean_text,
-        attachments=att_list,
+        text=text,
+        tags=tags,
+        attachments=attachments,
+        external_source=external_source,
+        external_id=external_id,
+        external_url=external_url,
+        priority=priority,
+        cleanup_attachments=True,
         allow_text_classification=allow_text_classification,
+        notify_deal_matches=notify_deal_matches,
+        note_ingester=note_ingester,
+        file_ingester=file_ingester,
     )
-    target_domain = classification.domain or "household"
-    resolved_vis = resolve_domain_visibility(target_domain, visibility)
-
-    # Route 1: Store Circular / Weekly Deals -> isolated `kitchen_deals` (auto-expiring + list alerts)
-    if target_domain == "kitchen_deals":
-        from app.services.kitchen_deals import ingest_circular_deals
-
-        upload_tuples: list[tuple[str, bytes, str]] = []
-        try:
-            for att in att_list[:6]:
-                fp = Path(att["file_path"])
-                if fp.is_file():
-                    upload_tuples.append(
-                        (
-                            str(att.get("filename") or fp.name),
-                            fp.read_bytes(),
-                            str(att.get("content_type") or "application/octet-stream"),
-                        )
-                    )
-            circular_res = ingest_circular_deals(
-                files=upload_tuples or None,
-                raw_text="\n\n".join(p for p in (caption, clean_text) if p) or None,
-                visibility=resolved_vis,
-                current_user=owner_user,
-                user_circles=user_circles,
-                notify_matches=notify_deal_matches,
-            )
-        finally:
-            for att in att_list:
-                fp_raw = att.get("file_path")
-                if fp_raw:
-                    try:
-                        Path(fp_raw).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-
-        store_name = str(circular_res.get("store") or "Store")
-        deal_count = int(circular_res.get("imported_count") or 0)
-        valid_until = str(circular_res.get("valid_until") or "")
-        matches = list(circular_res.get("matches") or [])
-        summary = f"Extracted {deal_count} deals from {store_name}" + (f" (valid until {valid_until})" if valid_until else "")
-        receipt_id = _record_headless_deals_receipt(
-            title=f"{store_name} Circular ({deal_count} deals)",
-            summary=summary,
-            owner_user=owner_user,
-            visibility=resolved_vis,
-            external_source=external_source,
-            external_id=external_id,
-            external_url=external_url,
-            metadata={
-                "store": store_name,
-                "imported_count": deal_count,
-                "valid_until": valid_until,
-                "match_count": len(matches),
-                "classification_method": classification.method,
-            },
-        )
-        return {
-            "ok": True,
-            "domain": "kitchen_deals",
-            "visibility": resolved_vis,
-            "classification": classification,
-            "document_id": receipt_id,
-            "deals_imported": deal_count,
-            "store": store_name,
-            "match_count": len(matches),
-            "attachments_queued": len(upload_tuples),
-        }
-
-    # Route 2: Kitchen Recipe (`kitchen`) or Standard Household / Future Domain (`household`, `health`, `finance`, ...)
-    effective_category = "recipe" if target_domain == "kitchen" and not category else category
-    doc_id: str | None = None
-    parent_uuid: UUID | None = None
-
-    if clean_text:
-        res = run_note(
-            NoteIngestRequest(
-                title=title,
-                text=clean_text,
-                category=effective_category,
-                tags=list(tags or []),
-                visibility=resolved_vis,  # type: ignore[arg-type]
-                domain=target_domain,  # type: ignore[arg-type]
-                owner_user=owner_user,
-                external_source=external_source,
-                external_id=external_id,
-                external_url=external_url,
-            )
-        )
-        doc_id = str(getattr(res, "document_id", "") or "") or None
-        if doc_id:
-            try:
-                parent_uuid = UUID(doc_id)
-            except ValueError:
-                parent_uuid = None
-
-    attachments_queued = 0
-    for att_idx, att in enumerate(att_list):
-        fp = Path(att["file_path"])
-        filename = str(att.get("filename") or fp.name)[:180]
-        mime = str(att.get("content_type") or "application/octet-stream").lower()
-        size_bytes = int(att.get("size_bytes") or (fp.stat().st_size if fp.is_file() else 0))
-        att_title = str(att.get("title") or (f"{filename} — {title[:80]}" if title else filename))
-        att_caption = str(att.get("caption") or caption or "") or None
-        att_ext_id = f"{external_id}:att:{att_idx}" if external_id else None
-        try:
-            f_res = run_file(
-                file_path=fp,
-                filename=filename,
-                content_type=mime,
-                size_bytes=size_bytes,
-                ingested_by=owner_user,
-                title=att_title,
-                caption=att_caption,
-                category=effective_category,
-                visibility=resolved_vis,
-                domain=target_domain,
-                owner_user=owner_user,
-                external_source=external_source,
-                external_id=att_ext_id,
-                external_url=external_url,
-                parent_document_id=parent_uuid,
-                priority=priority,
-                cleanup_file=True,
-                user_circles=user_circles,
-            )
-            attachments_queued += 1
-            if not doc_id:
-                doc_id = str(getattr(f_res, "document_id", "") or "") or None
-        except Exception:
-            logger.warning("Failed to ingest attachment %s for %s", filename, external_id or title, exc_info=True)
-            try:
-                fp.unlink(missing_ok=True)
-            except OSError:
-                pass
-
     return {
         "ok": True,
-        "domain": target_domain,
-        "visibility": resolved_vis,
-        "classification": classification,
-        "document_id": doc_id,
-        "attachments_queued": attachments_queued,
+        "domain": outcome.domain,
+        "visibility": outcome.visibility,
+        "classification": outcome.extra.get("classification"),
+        "document_id": outcome.document_id,
+        "attachments_queued": outcome.attachments_queued,
+        **{k: v for k, v in outcome.extra.items() if k != "classification"},
     }

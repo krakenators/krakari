@@ -1593,182 +1593,24 @@ def capture_in_thread(
                 domain=domain,
             )
 
-    # Classify incoming capture so circulars & recipes route cleanly without magic keywords
-    from app.services.input_classifier import classify_capture_input
+    # Synchronous chat wrapper: delegates classification, Domain Access Policy clamping,
+    # and domain-handler execution to the single unified `dispatch_capture()` core.
+    from app.services.smart_capture import dispatch_capture
 
-    classification = classify_capture_input(
-        explicit_domain=domain,
-        category=category,
-        visibility=resolved_vis,
-        title=title,
-        caption=caption,
-        text=clean_text,
-        attachments=effective_attachments,
-    )
-    if classification.domain == "kitchen" and (domain or "household") == "household":
-        domain = "kitchen"
-
-    attachment_names = [str(a.get("filename") or "") for a in effective_attachments]
-    if classification.domain == "kitchen_deals":
-        from app.services.kitchen_deals import ingest_circular_deals
-
-        upload_tuples: list[tuple[str, bytes, str]] = []
-        for att in effective_attachments[:6]:
-            fp = Path(att["file_path"])
-            upload_tuples.append(
-                (
-                    str(att.get("filename") or fp.name),
-                    fp.read_bytes(),
-                    str(att.get("content_type") or "application/octet-stream"),
-                )
-            )
-        circular_res = ingest_circular_deals(
-            files=upload_tuples or None,
-            raw_text="\n".join(p for p in (caption, clean_text) if p) or None,
-            visibility=resolved_vis,
-            current_user=owner_user,
-            user_circles=user_circles,
-            notify_matches=True,
-        )
-        store_name = circular_res["store"]
-        deal_count = circular_res["imported_count"]
-        valid_until = circular_res["valid_until"]
-        all_expired = bool(circular_res.get("all_expired"))
-        matches = circular_res.get("matches") or []
-        deals_preview = circular_res.get("deals") or []
-
-        if len(attachment_names) > 1:
-            user_display = f"Uploaded circular ({len(attachment_names)} files: {', '.join(attachment_names)})" + (
-                f"\n{clean_text}" if clean_text else ""
-            )
-        elif len(attachment_names) == 1:
-            user_display = f"Uploaded circular: {attachment_names[0]}" + (f"\n{clean_text}" if clean_text else "")
-        else:
-            user_display = clean_text
-
-        expiry_note = (
-            f"Note: printed dates ended **{valid_until}** — enable **Show expired** in Kitchen Deals to view them"
-            if all_expired
-            else f"auto-expires after **{valid_until}**, kept strictly out of main household records"
-        )
-        prefix = "Detected **Store Circular / Weekly Deals** — e" if classification.method == "llm" else "E"
-        lines = [
-            f"{prefix}xtracted **{deal_count} deal{'s' if deal_count != 1 else ''}** from **{store_name}** ({expiry_note})."
-        ]
-        if matches:
-            lines.append("\n**Matches your shopping lists & low pantry items:**")
-            for m in matches[:6]:
-                price = f" ({m['sale_price']})" if m.get("sale_price") else ""
-                reason = ", ".join(m.get("matched_reasons") or [])
-                lines.append(f"- **{m['item_name']}**{price} — {reason}")
-        if deals_preview:
-            lines.append("\n**Highlights:**")
-            for d in deals_preview[:6]:
-                price = f" — {d['sale_price']}" if d.get("sale_price") else ""
-                lines.append(f"- {d['item_name']}{price}")
-        lines.append("\n[Open Deals & Meal Plan →](/kitchen?tab=deals)")
-        assistant_text = "\n".join(lines)
-
-        new_title = thread["title"]
-        if new_title == "New Chat":
-            new_title = f"{store_name} Weekly Deals"
-
-        with get_conn() as conn:
-            user_row = conn.execute(
-                """
-                INSERT INTO chat_messages (thread_id, role, content, metadata)
-                VALUES (%s::uuid, 'user', %s, %s::jsonb)
-                RETURNING id, thread_id, role, content, sources, tool_calls, metadata, created_at
-                """,
-                (str(thread_id), user_display, json.dumps({**user_meta, "domain": "kitchen_deals"})),
-            ).fetchone()
-            assistant_row = conn.execute(
-                """
-                INSERT INTO chat_messages (thread_id, role, content, sources, tool_calls, metadata)
-                VALUES (%s::uuid, 'assistant', %s, '[]'::jsonb, %s::jsonb, %s::jsonb)
-                RETURNING id, thread_id, role, content, sources, tool_calls, metadata, created_at
-                """,
-                (
-                    str(thread_id),
-                    assistant_text,
-                    json.dumps(["ingest_circular_deals"]),
-                    json.dumps(
-                        {
-                            "domain": "kitchen_deals",
-                            "store": store_name,
-                            "imported_count": deal_count,
-                            "match_count": len(matches),
-                        }
-                    ),
-                ),
-            ).fetchone()
-            updated_thread = conn.execute(
-                """
-                UPDATE chat_threads
-                SET title = %s, updated_at = now()
-                WHERE id = %s::uuid
-                RETURNING id, owner_user, title, tuning_context, is_shared, archived, created_at, updated_at
-                """,
-                (new_title, str(thread_id)),
-            ).fetchone()
-            msg_count = conn.execute(
-                "SELECT count(*) AS cnt FROM chat_messages WHERE thread_id = %s::uuid",
-                (str(thread_id),),
-            ).fetchone()["cnt"]
-            conn.commit()
-
-        thread_out = dict(updated_thread)
-        thread_out["message_count"] = int(msg_count)
-        return {
-            "thread": thread_out,
-            "user_message": dict(user_row),
-            "assistant_message": dict(assistant_row),
-        }
-
-    results: list[Any] = []
     batch_id: str | None = None
-
     if effective_attachments:
         is_multi = len(effective_attachments) > 1
         if is_multi:
             batch_id = str(uuid4())
             user_meta["batch_id"] = batch_id
-
-        attachment_meta_list: list[dict[str, Any]] = []
-        for att in effective_attachments:
-            att_path: Path = att["file_path"]
-            safe_name = att.get("filename") or att_path.name
-            att_ctype = att.get("content_type")
-            att_size = att.get("size_bytes")
-            is_image = bool(att_ctype and str(att_ctype).lower().startswith("image/"))
-            attachment_meta_list.append(
-                {
-                    "filename": safe_name,
-                    "mime_type": att_ctype,
-                    "size_bytes": att_size,
-                }
-            )
-            res = ingest_file_from_path(
-                file_path=att_path,
-                filename=safe_name,
-                content_type=att_ctype,
-                content_hash=att.get("content_hash"),
-                size_bytes=att_size,
-                ingested_by=owner_user,
-                owner_user=owner_user,
-                visibility=resolved_vis,
-                domain=domain,
-                # For multi-file bundles, preserve each file's filename as title and share the message text as context caption
-                title=None if is_multi else (title or (clean_text if (clean_text and not is_image) else None)),
-                caption=(caption or clean_text or None) if is_multi else (caption or (clean_text if (clean_text and is_image) else None)),
-                category=category,
-                entities=entities,
-                doc_date=doc_date,
-                priority=1,
-                user_circles=user_circles,
-            )
-            results.append(res)
-
+        attachment_meta_list = [
+            {
+                "filename": att.get("filename") or Path(att["file_path"]).name,
+                "mime_type": att.get("content_type"),
+                "size_bytes": att.get("size_bytes"),
+            }
+            for att in effective_attachments
+        ]
         user_meta["attachment"] = attachment_meta_list[0]
         if is_multi:
             user_meta["attachments"] = attachment_meta_list
@@ -1783,71 +1625,39 @@ def capture_in_thread(
     else:
         user_meta["save_verbatim"] = True
         user_content = clean_text
-        res = ingest_note(
-            NoteIngestRequest(
-                text=clean_text,
-                title=title,
-                doc_date=doc_date,
-                ingested_by=owner_user,
-                owner_user=owner_user,
-                visibility=resolved_vis,
-                domain=domain,
-                category=category,
-                entities=entities or [],
-                metadata={"captured_via": "chat_verbatim"},
-            ),
-            user_circles=user_circles,
-        )
-        results.append(res)
 
-    capture_dicts = [r.model_dump(mode="json") for r in results]
-    scope_note = (
-        " (private to you)"
-        if resolved_vis == "private"
-        else (f" ({resolved_vis} circle)" if resolved_vis != "household" else "")
+    outcome = dispatch_capture(
+        owner_user=owner_user,
+        visibility=resolved_vis,
+        user_circles=user_circles,
+        explicit_domain=domain,
+        category=category,
+        title=title,
+        caption=caption,
+        text=clean_text,
+        entities=entities,
+        doc_date=doc_date,
+        attachments=effective_attachments,
+        priority=1,
+        cleanup_attachments=True,
+        allow_text_classification=False,
+        notify_deal_matches=True,
+        note_metadata={"captured_via": "chat_verbatim"} if not effective_attachments else None,
+        note_ingester=ingest_note,
+        file_ingester=ingest_file_from_path,
     )
-    if len(results) == 1:
-        only = results[0]
-        display_title = only.title or (effective_attachments[0]["filename"] if effective_attachments else "your note")
-        if only.status in ("queued", "processing"):
-            assistant_content = (
-                f"Uploaded **{display_title}** to Garage — processing and indexing it in the background. "
-                "You can ask questions about it right here once it finishes."
-            )
-        elif only.deduplicated:
-            assistant_content = f"**{display_title}** is already saved in Krakari."
-        else:
-            assistant_content = f"Saved **{display_title}** to Krakari{scope_note}."
-    else:
-        queued_count = sum(1 for r in results if r.status in ("queued", "processing"))
-        dedup_count = sum(1 for r in results if r.deduplicated)
-        display_title = (
-            clean_text
-            if clean_text
-            else f"{effective_attachments[0]['filename']} (+{len(results) - 1} more)"
-        )
-        if queued_count == len(results):
-            assistant_content = (
-                f"Uploaded **{len(results)} files** to Garage — processing and indexing them in the background. "
-                "You can ask questions about them right here once they finish."
-            )
-        elif dedup_count == len(results):
-            assistant_content = f"All **{len(results)} files** are already saved in Krakari."
-        elif queued_count > 0:
-            assistant_content = (
-                f"Queued **{queued_count} of {len(results)} files** for background processing"
-                f"{f' ({dedup_count} already saved)' if dedup_count else ''}{scope_note}."
-            )
-        else:
-            assistant_content = f"Saved **{len(results)} files** to Krakari{scope_note}."
 
-    assistant_meta: dict[str, Any] = {"captures": capture_dicts}
+    if outcome.domain != "household":
+        user_meta["domain"] = outcome.domain
+
+    assistant_meta: dict[str, Any] = dict(outcome.chat_metadata or {})
     if batch_id:
         assistant_meta["batch_id"] = batch_id
     prior_messages = thread["messages"]
     new_title = thread["title"]
-    if thread["title"] == "New Chat" and not prior_messages:
-        new_title = (display_title[:77].rstrip() + "...") if len(display_title) > 80 else display_title
+    if thread["title"] == "New Chat" and (not prior_messages or outcome.domain != "household"):
+        candidate_title = outcome.thread_title or outcome.title or clean_text or "New Chat"
+        new_title = (candidate_title[:77].rstrip() + "...") if len(candidate_title) > 80 else candidate_title
 
     with get_conn() as conn:
         user_row = conn.execute(
@@ -1861,10 +1671,15 @@ def capture_in_thread(
         assistant_row = conn.execute(
             """
             INSERT INTO chat_messages (thread_id, role, content, sources, tool_calls, metadata)
-            VALUES (%s::uuid, 'assistant', %s, '[]'::jsonb, '[]'::jsonb, %s::jsonb)
+            VALUES (%s::uuid, 'assistant', %s, '[]'::jsonb, %s::jsonb, %s::jsonb)
             RETURNING id, thread_id, role, content, sources, tool_calls, metadata, created_at
             """,
-            (str(thread_id), assistant_content, json.dumps(assistant_meta)),
+            (
+                str(thread_id),
+                outcome.chat_markdown,
+                json.dumps(outcome.chat_tool_calls or []),
+                json.dumps(assistant_meta, default=str),
+            ),
         ).fetchone()
         updated_thread = conn.execute(
             """
