@@ -14,6 +14,7 @@ import type {
 	EventRecord,
 	GmailLookupResponse,
 	GmailMessageDetail,
+	GmailSyncSuggestion,
 	HouseholdConfig,
 	HouseholdList,
 	HouseholdMember,
@@ -980,7 +981,9 @@ export const api = {
 		ok: boolean;
 		initialized?: boolean;
 		reanchored?: boolean;
+		mode?: string;
 		ingested?: number;
+		suggested?: number;
 		skipped?: number | string;
 		message?: string;
 		error?: string;
@@ -1045,6 +1048,30 @@ export const api = {
 		);
 	},
 
+	listGmailSuggestions(limit = 25): Promise<GmailSyncSuggestion[]> {
+		return apiFetch<GmailSyncSuggestion[]>(`/api/connectors/google/suggestions?limit=${limit}`);
+	},
+
+	saveGmailSuggestion(
+		suggestionId: string
+	): Promise<{ ok: boolean; document_id?: string; subject?: string; already_saved?: boolean }> {
+		return apiFetch(`/api/connectors/google/suggestions/${encodeURIComponent(suggestionId)}/save`, {
+			method: 'POST'
+		});
+	},
+
+	dismissGmailSuggestion(suggestionId: string): Promise<{ ok: boolean; dismissed?: boolean }> {
+		return apiFetch(`/api/connectors/google/suggestions/${encodeURIComponent(suggestionId)}/dismiss`, {
+			method: 'POST'
+		});
+	},
+
+	dismissAllGmailSuggestions(): Promise<{ ok: boolean; dismissed_count: number }> {
+		return apiFetch('/api/connectors/google/suggestions/dismiss-all', {
+			method: 'POST'
+		});
+	},
+
 	listAdminConnectors(): Promise<
 		Array<{
 			id: string | null;
@@ -1081,6 +1108,7 @@ export const api = {
 			scope: string;
 			label: string;
 			sync_enabled: boolean;
+			sync_mode: 'label_and_review' | 'label_and_auto' | 'label_only';
 			gmail_label: string;
 			gmail_query: string;
 			default_visibility: string;
@@ -1100,7 +1128,9 @@ export const api = {
 		ok: boolean;
 		initialized?: boolean;
 		reanchored?: boolean;
+		mode?: string;
 		ingested?: number;
+		suggested?: number;
 		skipped?: number | string;
 		message?: string;
 		error?: string;

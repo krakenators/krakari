@@ -6,6 +6,7 @@ from app.db import get_conn
 from app.mcp_client import get_mcp_manager
 from app.services.entities import list_core_entities
 from app.services.connectors import get_all_connector_briefing_events
+from app.services.gmail_sync import list_pending_gmail_suggestions
 from app.services.household import shared_circles_for_sql
 from app.services.kitchen import list_pantry_items
 from app.services.tasks import list_tasks
@@ -494,6 +495,15 @@ def get_insights(
             seen_cal.add(key)
             calendar_today.append(ev)
 
+    try:
+        gmail_suggestions = list_pending_gmail_suggestions(
+            current_user,
+            user_circles=user_circles,
+            limit=8,
+        )
+    except Exception:
+        gmail_suggestions = []
+
     briefing = _build_daily_briefing(
         current_user=current_user,
         open_tasks=open_tasks,
@@ -509,5 +519,6 @@ def get_insights(
         "open_tasks": open_tasks,
         "expiring_pantry": expiring_pantry,
         "calendar_today": calendar_today,
+        "gmail_suggestions": gmail_suggestions,
         "briefing": briefing,
     }

@@ -37,11 +37,20 @@
 	let gmailHref = $derived(safeHttpUrl(activeMessage?.gmail_url || event?.email_url));
 
 	async function runLookup(ev: CalendarEventBrief, overrideQuery?: string) {
-		const primary = (overrideQuery ?? ev.email_query ?? ev.title ?? '').trim();
-		if (!primary) return;
 		loading = true;
 		error = null;
 		try {
+			if (!overrideQuery && ev.message_id) {
+				const res = await api.readGoogleEmail(ev.message_id, ev.account_email || undefined);
+				activeMessage = res.message;
+				matches = [res.message];
+				queryUsed = ev.title;
+				customQuery = ev.title;
+				showSearchInput = false;
+				return;
+			}
+			const primary = (overrideQuery ?? ev.email_query ?? ev.title ?? '').trim();
+			if (!primary) return;
 			const res = await api.lookupGoogleEmail({
 				q: primary,
 				fallback_q: overrideQuery ? undefined : ev.title,

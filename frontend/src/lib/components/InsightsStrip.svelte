@@ -16,10 +16,17 @@
 		SlidersHorizontal,
 		Sparkles,
 		Sun,
-		UtensilsCrossed
+		UtensilsCrossed,
+		X
 	} from 'lucide-svelte';
 	import { api } from '$lib/api/client';
-	import type { CalendarEventBrief, InsightsData, PantryItem, TaskItem } from '$lib/api/types';
+	import type {
+		CalendarEventBrief,
+		GmailSyncSuggestion,
+		InsightsData,
+		PantryItem,
+		TaskItem
+	} from '$lib/api/types';
 	import EmailReaderDrawer from '$lib/components/EmailReaderDrawer.svelte';
 	import { appState } from '$lib/stores/user.svelte';
 	import { formatRelativeDays, formatShortDate, safeHttpUrl } from '$lib/utils/markdown';
@@ -54,6 +61,7 @@
 	let busyActionId = $state<string | null>(null);
 	let actionToast = $state<string | null>(null);
 	let activeEmailEvent = $state<CalendarEventBrief | null>(null);
+	let actedSuggestionIds = $state<string[]>([]);
 
 	$effect(() => {
 		if (briefingFocused) {
@@ -69,6 +77,9 @@
 	let openTasks = $derived(showTasks ? (insights?.open_tasks ?? []) : []);
 	let expiringPantry = $derived(showPantry ? (insights?.expiring_pantry ?? []) : []);
 	let calendarToday = $derived(showCalendar ? (insights?.calendar_today ?? []) : []);
+	let gmailSuggestions = $derived(
+		(insights?.gmail_suggestions ?? []).filter((s) => !actedSuggestionIds.includes(s.id))
+	);
 	let upcomingItems = $derived.by(() => {
 		if (!showUpcoming) return [];
 		const raw = insights?.upcoming ?? [];
@@ -94,6 +105,7 @@
 	let briefing = $derived(insights?.briefing ?? null);
 	let hasBriefingItems = $derived(
 		calendarToday.length > 0 ||
+			gmailSuggestions.length > 0 ||
 			openTasks.length > 0 ||
 			expiringPantry.length > 0 ||
 			upcomingItems.length > 0
@@ -171,6 +183,55 @@
 		} finally {
 			busyActionId = null;
 		}
+	}
+
+	async function saveGmailSuggestion(sug: GmailSyncSuggestion) {
+		if (busyActionId) return;
+		busyActionId = `sug:${sug.id}`;
+		try {
+			await api.saveGmailSuggestion(sug.id);
+			actedSuggestionIds = [...actedSuggestionIds, sug.id];
+			showToast(`Saved "${sug.subject}" to Vault`);
+			onRefresh?.();
+		} catch (err) {
+			console.error('Save Gmail suggestion failed', err);
+			showToast(err instanceof Error ? err.message : 'Failed to save email');
+		} finally {
+			busyActionId = null;
+		}
+	}
+
+	async function dismissGmailSuggestion(sug: GmailSyncSuggestion) {
+		if (busyActionId) return;
+		busyActionId = `sug:${sug.id}`;
+		try {
+			await api.dismissGmailSuggestion(sug.id);
+			actedSuggestionIds = [...actedSuggestionIds, sug.id];
+			showToast('Dismissed suggested email');
+			onRefresh?.();
+		} catch (err) {
+			console.error('Dismiss Gmail suggestion failed', err);
+		} finally {
+			busyActionId = null;
+		}
+	}
+
+	function previewSuggestion(sug: GmailSyncSuggestion) {
+		activeEmailEvent = {
+			title: sug.subject || '(No Subject)',
+			start: sug.message_date || '',
+			source: sug.account_label || sug.account_email || 'Gmail',
+			account_email: sug.account_email,
+			email_url: sug.external_url,
+			has_direct_email: true,
+			message_id: sug.message_id
+		};
+	}
+
+	function shortSender(from: string): string {
+		if (!from) return '';
+		const m = from.match(/^([^<]+)</);
+		return (m ? m[1] : from).replace(/^"|"$/g, '').trim();
 	}
 
 	function expiryBadge(days: number | null): string {
@@ -258,8 +319,8 @@
 			</div>
 		{:else if insights}
 			<div class="space-y-3">
-				<!-- Personalized Daily Briefing: Live Calendar + Needs Attention (Tasks) + Expiring Fridge/Pantry -->
-				{#if calendarToday.length > 0 || openTasks.length > 0 || expiringPantry.length > 0}
+				<!-- Personalized Daily Briefing: Live Calendar + Suggested Emails + Needs Attention (Tasks) + Expiring Fridge/Pantry -->
+				{#if calendarToday.length > 0 || gmailSuggestions.length > 0 || openTasks.length > 0 || expiringPantry.length > 0}
 					<div
 						class="rounded-2xl border bg-gradient-to-br from-amber-50/70 via-white to-white p-3.5 shadow-2xs transition dark:from-amber-950/20 dark:via-[#1d1d1b] dark:to-[#1d1d1b] {briefingFocused
 							? 'border-amber-400/90 ring-2 ring-amber-300/50 dark:border-amber-400/60 dark:ring-amber-500/20'
@@ -492,6 +553,84 @@
 								</div>
 							{/if}
 						</div>
+
+						{#if gmailSuggestions.length > 0}
+							<div
+								class="{calendarToday.length > 0 || openTasks.length > 0 || expiringPantry.length > 0
+									? 'mt-3 border-t border-amber-200/70 pt-3 dark:border-amber-500/20'
+									: ''} space-y-1.5"
+							>
+								<div class="flex items-center justify-between gap-2">
+									<span class="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-300">
+										<Mail class="h-3.5 w-3.5" />
+										<span>Suggested from Gmail ({gmailSuggestions.length})</span>
+									</span>
+									<a
+										href="/vault?tab=inbox"
+										class="text-[11px] font-medium text-amber-700 hover:underline dark:text-amber-400"
+									>
+										{gmailSuggestions.length > 2 ? `Review all (${gmailSuggestions.length}) →` : 'Open Inbox →'}
+									</a>
+								</div>
+								<div class="grid gap-1.5 sm:grid-cols-2">
+									{#each gmailSuggestions.slice(0, 2) as sug (sug.id)}
+										{@const isBusy = busyActionId === `sug:${sug.id}`}
+										<div class="flex min-w-0 items-start justify-between gap-2 rounded-xl border border-amber-200/80 bg-white/90 px-2.5 py-2 dark:border-amber-500/25 dark:bg-stone-900/60">
+											<div class="min-w-0 flex-1">
+												<button
+													type="button"
+													onclick={() => previewSuggestion(sug)}
+													title="Preview email text in Krakari"
+													class="block w-full truncate text-left text-xs font-medium text-stone-900 transition hover:text-amber-700 hover:underline dark:text-stone-100 dark:hover:text-amber-300"
+												>
+													{sug.subject}
+												</button>
+												<p class="truncate text-[11px] text-stone-500 dark:text-stone-400">
+													{shortSender(sug.sender)}
+													{#if sug.triage_reason}
+														• {sug.triage_reason}
+													{/if}
+												</p>
+												<div class="mt-1 flex flex-wrap items-center gap-1">
+													{#if sug.triage_category && sug.triage_category !== 'other'}
+														<span class="rounded-full bg-amber-100/90 px-1.5 py-0.5 text-[10px] font-medium capitalize text-amber-900 dark:bg-amber-500/20 dark:text-amber-300">
+															{sug.triage_category}
+														</span>
+													{/if}
+													{#if sug.account_label}
+														<span class="max-w-36 truncate rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-600 dark:bg-stone-800 dark:text-stone-400">
+															{sug.account_label}
+														</span>
+													{/if}
+												</div>
+											</div>
+											<div class="flex shrink-0 items-center gap-1">
+												<button
+													type="button"
+													disabled={isBusy}
+													onclick={() => saveGmailSuggestion(sug)}
+													title="Save this email to Krakari Vault"
+													class="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50"
+												>
+													<Check class="h-2.5 w-2.5" />
+													<span>Save</span>
+												</button>
+												<button
+													type="button"
+													disabled={isBusy}
+													onclick={() => dismissGmailSuggestion(sug)}
+													title="Dismiss suggestion"
+													aria-label={`Dismiss ${sug.subject}`}
+													class="inline-flex items-center justify-center rounded-full border border-stone-200 p-1 text-stone-500 transition hover:bg-stone-100 hover:text-stone-800 disabled:opacity-50 dark:border-stone-700 dark:text-stone-400 dark:hover:bg-stone-800"
+												>
+													<X class="h-2.5 w-2.5" />
+												</button>
+											</div>
+										</div>
+									{/each}
+								</div>
+							</div>
+						{/if}
 					</div>
 				{:else if !hasBriefingItems}
 					<div

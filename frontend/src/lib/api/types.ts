@@ -229,6 +229,29 @@ export interface CalendarEventBrief {
 	email_url?: string | null;
 	has_direct_email?: boolean;
 	email_query?: string | null;
+	message_id?: string | null;
+}
+
+export type GmailSyncMode = 'label_and_review' | 'label_and_auto' | 'label_only';
+
+export interface GmailSyncSuggestion {
+	id: string;
+	connector_id?: string | null;
+	owner_user: string;
+	visibility: string;
+	account_email?: string | null;
+	account_label?: string | null;
+	message_id: string;
+	thread_id?: string | null;
+	external_url?: string | null;
+	sender: string;
+	subject: string;
+	message_date: string;
+	snippet: string;
+	triage_category: string;
+	triage_reason: string;
+	status: string;
+	created_at?: string | null;
 }
 
 export interface GmailAttachmentBrief {
@@ -272,6 +295,7 @@ export interface InsightsData {
 	open_tasks?: TaskItem[];
 	expiring_pantry?: PantryItem[];
 	calendar_today?: CalendarEventBrief[];
+	gmail_suggestions?: GmailSyncSuggestion[];
 	briefing?: {
 		user?: string;
 		headline?: string;
