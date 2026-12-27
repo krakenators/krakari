@@ -50,6 +50,19 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
   - [x] Add stateful **Invariant** tool-call policy engine in `ToolRegistry`/`MCPClientManager` (taint propagation from `private`/`finance` reads to outbound MCP/shared writes, per-turn mutation caps, audit log)
   - [x] Wire unified security alerting (`ntfy`/Alertmanager) + write `docs/security-runbook.md`
 
+### Cross-Cutting Track — Agent Harness Engine & Memory Hygiene *(H1–H2)*
+> **Goal:** Strengthen Krakari's core household agentic harness — faster multi-tool execution, higher provider cache hit rates, regression-tested tool routing, and long-horizon memory accuracy across years of family data.
+
+- [ ] **Phase H1 — Harness Speed, Prompt Caching & Behavioral Evals *(Quick Wins before Phase 5)*:**
+  - [ ] **Parallel Read-Only Tool Execution (`app/llm.py`):** Run concurrent read-only tool calls within a turn in parallel while keeping mutating tools sequential so Phase S4 `AgentPolicyEngine` taint ordering stays deterministic
+  - [ ] **Prompt-Cache-Friendly Prefix Layout & Deterministic Tool Order (`app/llm.py`, `app/services/chat.py`):** Keep static instructions and deterministically ordered tool schemas at the leading prefix and place dynamic per-turn context (date, active user/circles, connected accounts) at the tail to maximize KV-cache hit rates across `LLMRouter` providers
+  - [ ] **Actionable Tool Errors ("ACI") & Compact Payloads:** Return structured recovery hints on empty results or ID mismatches (e.g., matching task IDs/titles or suggested search terms) and bound noisy tool outputs to eliminate wasted retry rounds as connectors scale
+  - [ ] **Household Golden Behavioral Eval Suite *(Sibling to Phase S3 `ai-security-evals.yml`)*:** Maintain a 25–30 case anonymized behavioral eval verifying tool selection, circle-visibility enforcement, and non-hallucination on missing records so `LLM_MODEL` swaps and prompt edits can be validated automatically
+- [ ] **Phase H2 — Long-Horizon Memory Hygiene & Proactive Triggers *(Enables Phase 3 Scale & Phase 5/6)*:**
+  - [ ] **Fact & Record Superseding (`supersedes` via `object_links` / `superseded_by`):** Allow newer records (rescheduled flights, updated insurance cards, switched doctors) to supersede older ones so hybrid RAG stops retrieving stale facts alongside current truth
+  - [ ] **Rolling Long-Thread Compaction (`app/services/chat.py`):** Replace fixed `prior_messages[-10:]` slicing with a rolling pinned summary of older turns so long planning, Deep Research (Phase 5), and Health/Finance (Phase 6) threads retain early context
+  - [ ] **Proactive Event → Approval-Card Loop *(Paired with Phase 3 `domain_events` Outbox)*:** Route automated pipe triggers (e.g., school permission slips, travel confirmations, or bills landing in shared Gmail) into confirmation-gated `ActionConfirmCard` proposals for 1-tap family approval
+
 ---
 
 ## Up Next (Prioritized Phases)
@@ -60,7 +73,7 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 - [x] Add persistent `mcp_pending_actions` (migration `005`) + inline **Approve & Run / Cancel** confirmation cards (`ActionConfirmCard.svelte`) in chat before executing any mutating MCP tool
 - [x] Add **Settings → Live Connections (MCP)** health & tool discovery UI + live Calendar hook in Home Daily Briefing
 - [x] Prepare declarative per-user Google Calendar & Gmail MCP manifests (`k3s-homelab/apps/family-rag/google-mcp.yaml` + `mcp-config.yaml`) and setup guide (`docs/mcp-google-setup.md`)
-- [ ] Populate Google Cloud OAuth Client ID/Secret once at the platform level and wire Google Calendar & Gmail through the **1-Click Connectors** flow below (superseding manual per-user secret/sidecar setup)
+- [x] Populate Google Cloud OAuth Client ID/Secret once at the platform level and wire Google Calendar & Gmail through the **1-Click Connectors** flow below (superseding manual per-user secret/sidecar setup)
 
 ### Phase 2E — Zero-Friction Connectors & Auto-Bootstrapped Secrets *(Product-Grade Onboarding)*
 > **Goal:** Eliminate manual secret/password copy-pasting (OpenBao edits, Gmail App Passwords, manual VAPID keygen) by separating **platform-level config** (done once by the operator or auto-bootstrapped) from **1-click per-user Connectors** (Anthropic Connectors pattern: OAuth 2.0 + encrypted Postgres token vault + MCP/sync bridge).
@@ -80,29 +93,28 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 - [x] **Automated Cloudflare Connectivity, Terraform Bootstrap & Hardened Zero-Double-Login Auth (Phase 2E Part 2 — live in `v0.8.1`):**
   - **Terraform Bootstrap (`k3s-homelab/terraform/` — Cloudflare v5 + OpenBao + Random):** Idempotently generates internal root keys in OpenBao (`PII_VAULT_KEY`, `PII_HMAC_KEY`), provisions an HA **Cloudflare Tunnel** (`cloudflared` pulling `TUNNEL_TOKEN` via ESO, isolated by `NetworkPolicy` to API `:8000` only), proxied DNS, **Cloudflare Access** policies (7-day `168h` sessions + narrow **Bypass ONLY on `/api/connectors/google/callback`**), **TLS 1.3 `Full (Strict)` + Always Use HTTPS**, and an edge **Cache Bypass** ruleset (`cache = false`)
   - **Strict Single-Mode Auth (`AUTH_MODE=cloudflare`):** Cryptographically verifies Cloudflare Access's RS256 `Cf-Access-Jwt-Assertion` JWT via team JWKS (validating signature, `iss`, `aud`, `exp`/`nbf`, and `CF_ACCESS_EMAIL_MAP` allowlist) with strict single-auth-mode enforcement (zero cross-mode fallback to `Remote-User`) alongside `builtin` and `proxy` modes for self-hoster portability
-- [ ] **Connector Sync Metadata & 3-State Setup Wizard (Migration `012`):**
-  - Extend `user_connectors` with `config` JSONB (label/sender filters, polling cadence, target circle) and `sync_cursor` JSONB (`history_id`, `sync_token`, `last_synced_at`, `last_error`), keeping all per-user OAuth tokens Fernet-encrypted in Postgres (zero OpenBao access from app pods); upgrade Settings → Connectors to a 3-state wizard (`Unconfigured` → `Scoped Policy` → `Active & Healthy`) with write-only secret handling and manual **"Sync Now"**
+- [x] **Connector Sync Metadata, 3-State Setup Wizard & Shared Household Accounts (Migrations `013`–`014`, live in `v0.10.0`):**
+  - Extended `user_connectors` with `config` JSONB (label/sender filters, polling cadence, target visibility), `sync_cursor` JSONB (`history_id`, `last_synced_at`, `last_error`), and `scope`/`label` for **Admin-managed Shared Household Google Accounts** (circle-scoped Calendar & Gmail with `prompt=select_account consent` reusing `/api/connectors/google/callback`, all tokens Fernet-encrypted in Postgres with zero OpenBao access from app pods)
+  - Upgraded Settings → Connectors to a 3-state wizard (`Unconfigured` → `Scoped Policy` → `Active & Healthy`) with Policy editor, manual **"Sync Now"**, and read-only shared-account visibility; added Admin `/admin` management for shared household accounts
 - [ ] **Future Connectors on the Same Pattern:** Microsoft 365 / Outlook, Apple iCloud (CalDAV), Notion, Todoist, Home Assistant
 
 ### Phase 3 — Pluggable Ingest Pipes (`gmail-sync` + Google Calendar) & Event Fan-Out
-- [ ] **First Automated Pipe — Gmail (`gmail.readonly` + History ID):**
-  - Incremental worker sync using Gmail `history.list` with the persisted `history_id` cursor (never re-scans the full inbox)
-  - **Deterministic pre-filter before any LLM/OCR:** drops bulk newsletters (`List-Unsubscribe` / `CATEGORY_PROMOTIONS`), tiny inline signature images, and already-ingested `external_id = gmail:<msg_id>`
-  - Emits matching emails + PDF/image attachments into the unified `smart_capture` / `ingest_jobs` queue (routing store deal emails → `kitchen_deals`, bills/receipts/vet notices → `household`, and sensitive docs → Phase 5B Privacy Shield) and auto-links threads/attachments to Household Ontology entities
-- [ ] **Live Google Calendar (`calendar.readonly`):** Rides on the same Google OAuth connector to populate upcoming household events on the **Today** briefing card and answer schedule queries in Chat
-- [ ] **Lightweight Postgres Event Fan-Out (`domain_events` Outbox + Subscriber Registry):** Postgres-backed `domain_events` outbox + worker subscriber registry (`capture.received`, `document.ingested`, `deal.imported`) so new modules can tap into pipeline events with ACID guarantees, backpressure, and `0 MiB` extra broker infrastructure (no Kafka overhead)
+- [x] **First Automated Pipe — Gmail (`gmail.readonly` + History ID, live in `v0.10.0`):**
+  - Incremental worker sync (`process_due_connector_syncs`) across personal and enabled shared household connectors using Gmail `history.list` with persisted `history_id` cursor (never re-scans the full inbox)
+  - **Deterministic pre-filter before any LLM/OCR:** drops bulk newsletters (`List-Unsubscribe` / `CATEGORY_PROMOTIONS`) and already-ingested `external_id = gmail:<msg_id>`, populates `external_url` with `authuser`-scoped Gmail thread links, and passes content through Phase 5B Privacy Shield
+- [x] **Live Google Calendar (`calendar.readonly`) & Plain-Text In-App Email Viewer (`v0.10.0`):** Rides on personal + shared Google OAuth connectors to populate upcoming household events on the **Today** briefing card, answer schedule/Gmail queries in Chat (with optional `account` selector), and open related emails in a mobile-friendly **plain-text-only** in-app drawer (`Cache-Control: no-store`, zero HTML/iframe surface)
+- [ ] **Lightweight Postgres Event Fan-Out (`domain_events` Outbox + Subscriber Registry):** Postgres-backed `domain_events` outbox + worker subscriber registry (`capture.received`, `document.ingested`, `deal.imported`) so new modules and **Phase H2** proactive approval-card triggers can tap into pipeline events with ACID guarantees, backpressure, and `0 MiB` extra broker infrastructure (no Kafka overhead)
 
 ### Phase 4 — Personalized Daily Briefing, Interactive Action Pills & Notifications
-- [ ] **Conversational Personalized Daily Briefing** tailored to whoever is signed in (*"Hey Sam, here's what's on your calendar today, your open tasks, and make sure you eat the raspberries in the fridge before they spoil!"*):
-  - Blends **live Calendar (MCP)** + **assigned/household `tasks`** + **expiring `pantry_items` (fridge/freezer)** + **upcoming household `events`**
-  - Embeds **1-tap interactive action pills** directly on briefing items (e.g., **`I finished the raspberries`**, **`Running low → Add to Groceries`**, **`Mark Done`**, **`Snooze`**) that mutate Postgres state immediately
-  - *(Note: v1 Briefing Card with Tasks + Expiring Pantry + Household Events can ship early right after Phase 2C, then plug in live Calendar automatically in Phase 2D)*
+- [x] **Conversational Personalized Daily Briefing** tailored to whoever is signed in (*"Hey Sam, here's what's on your calendar today, your open tasks, and make sure you eat the raspberries in the fridge before they spoil!"*):
+  - Blends **live Calendar (personal + shared Google)** + **assigned/household `tasks`** + **expiring `pantry_items` (fridge/freezer)** + **upcoming household `events`**
+  - Embeds **1-tap interactive action pills** directly on briefing items (e.g., **`I finished it`**, **`Finished + Groceries`**, **`Snooze`**, and **in-app Email Reader**) that mutate Postgres state or inspect live email immediately
 - [x] Build pluggable notification & daily digest delivery engine (`008_notifications_and_prefs`, `app/services/notifications.py`, `app/routers/notifications.py`, 60s worker scheduler, Settings UI, unified Home Briefing landing page, and self-hosted `ntfy.example.com`) supporting **ntfy**, **Native PWA Web Push (VAPID)**, and **HTML Email** with HMAC-signed 1-tap action links *(live in prod `v0.7.0`)*
 - [x] Zero-config Native PWA Web Push via auto-bootstrapped VAPID keys (Phase 2E, Migration `009`) — default push experience with zero external mail accounts *(live in prod `v0.8.0`)*
 - [ ] *(Optional — if HTML email digests are desired)* Replace personal Gmail App Password SMTP with a scoped, send-only platform email option: **Amazon SES** on `example.com` (Route 53 DKIM/SPF, sandbox mode for verified family recipients) and/or a lightweight **Resend HTTPS API** sender (port `443`, no outbound SMTP `587` required)
 - [ ] Add first-person relevance boost in `hybrid_search` / `query_events` (*"my calendar"*, *"my car"*, *"my doctor"*)
 - [ ] Add 1-tap `For Me` | `Household` | `Private` lens pills on Timeline & Library
-- [ ] Add lightweight **Settings → Connections & Sync Health** view (MCP server status, last sync cursor, retry/sync-now)
+- [x] Add lightweight **Settings & Admin → Connections & Sync Health** views (connector status, policy config, last sync cursor, test/sync-now)
 
 ### Phase 4B — Kitchen Deals, Circulars & Deal-Driven Meal Planning (`domain = 'kitchen'`)
 > **Goal:** Let household members upload weekly grocery circulars, Costco coupon books, or store promo emails to drive weekly meal planning and deal alerts — strictly isolated in the `kitchen` domain with automatic expiration so expired sales never clutter main household records or Timeline.
@@ -150,9 +162,9 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
   - *(Optional upgrade)* Support an optional sidecar (`docling-serve-cpu`, `UVICORN_WORKERS=1`) for complex multi-column tax forms/tables if RapidOCR + PyMuPDF falls short
   - *(Optional)* Lightweight pre-OCR blur/quality gate routing unreadable scans to a manual review queue
 - [ ] **Layered Redaction & Re-hydration Middleware (Hooked into `LLMRouter`):**
-  - **Stage 1 (Deterministic Regex + Checksums):** SSN, EIN, US routing/bank account numbers, credit/debit cards (Luhn), IBAN, phone/email, DOBs
-  - **Stage 2 (Local NER — Microsoft Presidio):** Tuned on synthetic versions of household forms to catch names, addresses, and provider IDs → maps deterministically to consistent placeholders (`[PARTY_1]`, `[ACCT_1]`, `[SSN_1]`)
-  - **Fail-Closed `LLMRouter` Privacy Policies (Per-Domain Configurable):**
+  - [x] **Stage 1 (Deterministic Regex + Checksums + Admin PII Controls — live in `v0.9.0`):** Reversible local tokenization & streaming re-hydration for SSN, EIN, US routing/bank account numbers, credit/debit cards (Luhn), IBAN, and medical/policy IDs, plus Admin-configurable toggles for street addresses (`ADDR`), DOBs (`DOB`), driver's licenses (`DL`), secrets (`SECRET`), phones (`PHONE`), and emails (`EMAIL`)
+  - [ ] **Stage 2 (Local NER — Microsoft Presidio):** Tuned on synthetic versions of household forms to catch names and unstructured identifiers → maps deterministically to consistent placeholders (`[PARTY_1]`, `[ACCT_1]`, `[SSN_1]`)
+  - [ ] **Fail-Closed `LLMRouter` Privacy Policies (Per-Domain Configurable):**
     - `direct_cloud`: Standard path for non-sensitive domains (e.g., `kitchen` recipes & grocery circulars)
     - `tokenized_cloud`: Local OCR → tokenize PII → send redacted text to Gemini API → validate placeholder integrity → re-hydrate locally before displaying to the user
     - `local_only`: Strict local-only processing (Ollama/local extractor) with **no external fallback** for highest-sensitivity records
@@ -235,6 +247,11 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 ---
 
 ## Recently Completed
+- [x] **Shared Household Google Accounts & Plain-Text In-App Email Viewer (`v0.10.0`, Prod & Dev):**
+  - Admin-managed shared Google Calendar & Gmail accounts scoped by circle (`migrations/014_shared_connectors.sql`, `prompt=select_account consent`, full Policy editor, read-only Settings summary, multi-account Today's Briefing, optional `account` selector in chat tools, and scheduled background Gmail sync).
+  - Direct `authuser`-scoped Gmail & Calendar deep links on synced records (`external_url`) and chat tools (`gmail_url`), plus a mobile-first **plain-text-only In-App Email Reader Drawer** (`GET /api/connectors/google/emails/{lookup,id}` with `Cache-Control: no-store` and zero HTML/iframe/tracking-pixel surface) for reading flight/reservation emails directly from Today's Briefing.
+- [x] **Privacy Shield Hardening, Admin PII Controls & OmniComposer/Mobile Polish (`v0.9.0`, Prod & Dev):**
+  - Hardened streaming PII token re-hydration and `save_note` plaintext preservation, added Admin-configurable PII Shield category toggles (`ADDR`, `DOB`, `DL`, `SECRET`, `PHONE`, `EMAIL`), fixed OmniComposer chat-flow & deals tool routing, and polished mobile/desktop responsive layouts (Today's Briefing, Kitchen, Settings, Admin, Dossiers).
 - [x] **Cloudflare Tunnel + Access, Terraform Bootstrap & Strict Single-Mode Auth (`v0.8.1`, Prod & Dev):**
   - Native RS256 `Cf-Access-Jwt-Assertion` JWT verification (`app/services/cloudflare_access.py`) with strict single `AUTH_MODE` enforcement (`builtin` | `cloudflare` | `proxy` | `dev_insecure` — zero cross-mode fallback), Terraform v5 provisioning of HA `cloudflared` + TLS 1.3 `Full (Strict)` + edge Cache Bypass + 7-day Access sessions + narrow Google OAuth callback bypass + OpenBao `PII_VAULT_KEY`/`PII_HMAC_KEY` bootstrap, and zero-trust `NetworkPolicy` micro-segmentation (`cloudflared` → API `:8000` only).
 - [x] **Open-Source Public Launch (`Krakari v0.8.0`), Kitchen Deals, Vault Dossiers & OOM-Safe Smart Capture (`v0.8.0`, Prod & Dev):**
