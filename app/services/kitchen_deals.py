@@ -66,6 +66,7 @@ _MATCH_STOPWORDS = frozenset(
         "select",
         "assorted",
         "varieties",
+        "variety",
         "brand",
         "count",
         "box",
@@ -73,6 +74,10 @@ _MATCH_STOPWORDS = frozenset(
         "bottle",
         "can",
         "jar",
+        "carton",
+        "container",
+        "tub",
+        "clamshell",
         "oz",
         "lb",
         "lbs",
@@ -80,6 +85,201 @@ _MATCH_STOPWORDS = frozenset(
         "pk",
     }
 )
+
+# Harmless prep/marketing qualifiers stripped when computing core ingredient tokens
+_SOFT_QUALIFIERS = frozenset(
+    {
+        "boneless",
+        "skinless",
+        "bone",
+        "unsalted",
+        "salted",
+        "low",
+        "reduced",
+        "sodium",
+        "fat",
+        "free",
+        "lean",
+        "extra",
+        "virgin",
+        "raw",
+        "sliced",
+        "diced",
+        "chopped",
+        "minced",
+        "shredded",
+        "crushed",
+        "grated",
+        "whole",
+        "large",
+        "medium",
+        "small",
+        "baby",
+        "jumbo",
+        "mini",
+        "choice",
+        "prime",
+        "grade",
+        "grass",
+        "fed",
+        "pasture",
+        "raised",
+        "cage",
+        "wild",
+        "caught",
+        "local",
+        "artisan",
+        "baked",
+        "style",
+        "classic",
+        "original",
+        "traditional",
+        "homestyle",
+        "pure",
+        "real",
+    }
+)
+
+# Product-form nouns that define a distinct grocery item/aisle (must match symmetrically:
+# e.g. "beef broth" NEVER matches "ground beef"; "apples" NEVER matches "apple pie").
+_DERIVATIVE_FORMS = frozenset(
+    {
+        "broth",
+        "stock",
+        "bouillon",
+        "paste",
+        "sauce",
+        "salsa",
+        "puree",
+        "soup",
+        "oil",
+        "vinegar",
+        "powder",
+        "seasoning",
+        "spice",
+        "rub",
+        "mix",
+        "extract",
+        "syrup",
+        "juice",
+        "cider",
+        "pie",
+        "cake",
+        "bread",
+        "bun",
+        "roll",
+        "chip",
+        "cracker",
+        "cookie",
+        "cereal",
+        "pasta",
+        "noodle",
+        "flour",
+        "meal",
+        "starch",
+        "butter",
+        "cheese",
+        "cream",
+        "yogurt",
+        "milk",
+        "ice",
+        "sorbet",
+        "jam",
+        "jelly",
+        "preserve",
+        "dressing",
+        "marinade",
+        "gravy",
+        "dip",
+        "spread",
+        "sausage",
+        "bacon",
+        "jerky",
+        "ham",
+        "salami",
+        "pepperoni",
+        "nugget",
+        "patty",
+        "burger",
+        "meatball",
+        "ketchup",
+        "mustard",
+        "mayo",
+        "mayonnaise",
+        "relish",
+        "pickle",
+    }
+)
+
+# Meat/protein cuts: if the item specifies a cut, the deal must match that cut;
+# if both sides specify cuts, they must overlap (generic "chicken" can still match "chicken thighs").
+_MEAT_CUTS = frozenset(
+    {
+        "ground",
+        "breast",
+        "thigh",
+        "wing",
+        "drumstick",
+        "tender",
+        "tenderloin",
+        "roast",
+        "steak",
+        "chop",
+        "rib",
+        "loin",
+        "brisket",
+        "flank",
+        "sirloin",
+        "ribeye",
+        "chuck",
+        "shank",
+        "fillet",
+        "cutlet",
+    }
+)
+
+# Protein/plant bases that change the item when present on only one side
+# (e.g. "peanut butter" vs "butter", "almond milk" vs "whole milk", "ground turkey" vs "ground beef").
+_SUBSTITUTE_BASES = frozenset(
+    {
+        "almond",
+        "oat",
+        "soy",
+        "coconut",
+        "cashew",
+        "peanut",
+        "walnut",
+        "pecan",
+        "hazelnut",
+        "sunflower",
+        "sesame",
+        "rice",
+        "hemp",
+        "flax",
+        "vegan",
+        "plant",
+        "veggie",
+        "vegetarian",
+        "tofu",
+        "cauliflower",
+        "turkey",
+        "chicken",
+        "beef",
+        "pork",
+        "lamb",
+        "fish",
+        "salmon",
+        "shrimp",
+        "tuna",
+    }
+)
+
+_TOKEN_ALIASES = {
+    "loaf": "bread",
+    "loaves": "bread",
+    "filet": "fillet",
+    "filets": "fillet",
+}
 
 DEAL_EXTRACTION_PROMPT = """You extract structured grocery & household deals from store circulars, Costco coupon books, promo flyers, or deal emails.
 
@@ -148,6 +348,7 @@ Rules:
 - Prioritize deals and expiring fridge/pantry items first; weave in saved family recipes whenever they fit naturally.
 - Whenever `web_recipe_candidates` are provided, actively ground non-saved meals in those real web recipes and include their exact verified `recipe_url` and `recipe_source` by default (never invent URLs).
 - Only include items in `missing_ingredients` that the family still needs to buy — omit items already in `pantry_in_stock` or `already_on_shopping_list`.
+- Only set `deal_id` when the active deal is for the EXACT same grocery item (never link a derivative like `beef broth` to `ground beef`, `garlic powder` to `garlic`, or `peanut butter` to `butter`).
 - Keep meals realistic for busy weeknights unless the user asks otherwise.
 """
 
@@ -187,21 +388,79 @@ def _parse_iso_date(raw: Any) -> date | None:
         return None
 
 
+def _canonical_word(word: str) -> str:
+    w = _TOKEN_ALIASES.get(word, word)
+    if w.endswith("ies") and len(w) > 4:
+        w = w[:-3] + "y"
+    elif w.endswith(("oes", "ches", "shes", "xes", "zes", "sses")) and len(w) > 4:
+        w = w[:-2]
+    elif w.endswith("s") and len(w) > 3 and not w.endswith(("ss", "us", "is")):
+        w = w[:-1]
+    return _TOKEN_ALIASES.get(w, w)
+
+
 def _tokenize_for_match(text: str) -> set[str]:
     words = re.findall(r"[a-z0-9]+", (text or "").lower())
     out: set[str] = set()
-    for w in words:
-        if len(w) < 3 or w in _MATCH_STOPWORDS:
+    for raw in words:
+        if len(raw) < 3 or raw.isdigit() or raw in _MATCH_STOPWORDS:
             continue
-        # Basic singularization so "berries"/"berry" or "eggs"/"egg" match cleanly
-        if w.endswith("ies") and len(w) > 4:
-            out.add(w[:-3] + "y")
-        elif w.endswith("es") and len(w) > 4:
-            out.add(w[:-2])
-        elif w.endswith("s") and len(w) > 3:
-            out.add(w[:-1])
-        out.add(w)
+        # Drop pure numeric weight/count tokens like "16oz", "2lb", "12ct"
+        if re.fullmatch(r"\d+[a-z]{1,3}", raw):
+            continue
+        stem = _canonical_word(raw)
+        if len(stem) >= 3 and stem not in _MATCH_STOPWORDS:
+            out.add(stem)
     return out
+
+
+def _core_tokens(tokens: set[str]) -> set[str]:
+    core = tokens - _SOFT_QUALIFIERS
+    return core if core else tokens
+
+
+def _score_deal_match(item_name: str, deal_name: str) -> float:
+    """Return a high-precision match score (> 0) when `deal_name` genuinely matches `item_name`, else 0.0."""
+    item_toks = _tokenize_for_match(item_name)
+    deal_toks = _tokenize_for_match(deal_name)
+    if not item_toks or not deal_toks:
+        return 0.0
+
+    # 1. Derivative product-form parity: "beef broth" != "ground beef", "apples" != "apple pie"
+    if (item_toks & _DERIVATIVE_FORMS) != (deal_toks & _DERIVATIVE_FORMS):
+        return 0.0
+
+    # 2. Substitute / protein-base parity: "almond milk" != "whole milk", "peanut butter" != "butter",
+    #    "ground turkey" != "ground beef"
+    if (item_toks & _SUBSTITUTE_BASES) != (deal_toks & _SUBSTITUTE_BASES):
+        return 0.0
+
+    # 3. Meat-cut compatibility: requested cut must appear in deal; conflicting cuts reject
+    item_cuts = item_toks & _MEAT_CUTS
+    deal_cuts = deal_toks & _MEAT_CUTS
+    if item_cuts and not (item_cuts <= deal_cuts):
+        return 0.0
+    if item_cuts and deal_cuts and not (item_cuts & deal_cuts):
+        return 0.0
+
+    # 4. Core token coverage (after removing harmless prep/marketing qualifiers)
+    item_core = _core_tokens(item_toks)
+    deal_core = _core_tokens(deal_toks)
+    overlap = item_core & deal_core
+    if not overlap:
+        return 0.0
+
+    n_item = len(item_core)
+    if n_item == 1:
+        matched = overlap == item_core
+    elif n_item == 2:
+        matched = len(overlap) == 2
+    else:
+        matched = len(overlap) >= 2 and (len(overlap) / n_item) >= 0.67
+
+    if not matched:
+        return 0.0
+    return (len(overlap) / max(1, n_item)) + 0.1 * len(overlap)
 
 
 def find_matching_deals_for_item_name(
@@ -210,25 +469,13 @@ def find_matching_deals_for_item_name(
     *,
     max_matches: int = 2,
 ) -> list[dict[str, Any]]:
-    """Return active deals matching a shopping list item name (handles singular/plural & multi-word overlap)."""
-    item_toks = _tokenize_for_match(item_name)
-    if not item_toks:
-        return []
+    """Return active deals matching a shopping list item name (high-precision semantic token matching)."""
     scored: list[tuple[float, dict[str, Any]]] = []
     for deal in deals:
         if deal.get("is_expired"):
             continue
-        deal_toks = _tokenize_for_match(str(deal.get("item_name") or ""))
-        if not deal_toks:
-            continue
-        overlap = item_toks & deal_toks
-        if not overlap:
-            continue
-        # High-precision match: 1-word item must match completely; multi-word item needs >= 2 tokens or >= 50% coverage
-        if (len(item_toks) == 1 and overlap == item_toks) or (
-            len(item_toks) >= 2 and (len(overlap) >= 2 or len(overlap) / len(item_toks) >= 0.5)
-        ):
-            score = len(overlap) / max(1, len(item_toks)) + 0.1 * len(overlap)
+        score = _score_deal_match(item_name, str(deal.get("item_name") or ""))
+        if score > 0.0:
             scored.append((score, deal))
     scored.sort(key=lambda pair: pair[0], reverse=True)
     return [d for _, d in scored[:max_matches]]
@@ -244,7 +491,7 @@ def match_deals_against_household(
     if not deals:
         return []
 
-    targets: list[tuple[set[str], str, str, bool]] = []  # (tokens, raw_name, reason, is_shopping_list)
+    targets: list[tuple[str, str, bool]] = []  # (raw_name, reason, is_shopping_list)
 
     try:
         lists = list_all_lists(current_user=current_user, user_circles=user_circles, include_archived=False)
@@ -257,9 +504,9 @@ def match_deals_against_household(
             ) or []
             list_name = str(lst.get("name") or "Shopping List")
             for it in items:
-                toks = _tokenize_for_match(str(it.get("name") or ""))
-                if toks:
-                    targets.append((toks, str(it["name"]), f"On your {list_name} list", True))
+                name = str(it.get("name") or "").strip()
+                if name:
+                    targets.append((name, f"On your {list_name} list", True))
     except Exception as exc:
         logger.debug("Deal matching skipped lists: %s", exc)
 
@@ -268,10 +515,10 @@ def match_deals_against_household(
         for p in pantry:
             status = str(p.get("status") or "")
             if status in ("low", "out"):
-                toks = _tokenize_for_match(str(p.get("name") or ""))
-                if toks:
+                name = str(p.get("name") or "").strip()
+                if name:
                     label = "Out of stock in pantry" if status == "out" else "Running low in pantry"
-                    targets.append((toks, str(p["name"]), label, False))
+                    targets.append((name, label, False))
     except Exception as exc:
         logger.debug("Deal matching skipped pantry: %s", exc)
 
@@ -282,17 +529,13 @@ def match_deals_against_household(
     for deal in deals:
         if deal.get("is_expired"):
             continue
-        deal_toks = _tokenize_for_match(str(deal.get("item_name") or ""))
-        if not deal_toks:
+        deal_name = str(deal.get("item_name") or "")
+        if not deal_name.strip():
             continue
         reasons: list[str] = []
         on_shopping_list = False
-        for t_toks, t_name, reason, is_list in targets:
-            overlap = deal_toks & t_toks
-            # Require full target match for 1-word targets, or >= 1 strong token (or >= 50% overlap)
-            if (len(t_toks) == 1 and overlap == t_toks) or (
-                len(t_toks) >= 2 and (len(overlap) >= 2 or len(overlap) / len(t_toks) >= 0.5)
-            ):
+        for t_name, reason, is_list in targets:
+            if _score_deal_match(t_name, deal_name) > 0.0:
                 if is_list:
                     on_shopping_list = True
                 tag = f"{reason} ({t_name})"
@@ -783,7 +1026,6 @@ def generate_deal_meal_plan(
         temperature=0.4,
     )
     deals_by_id = {str(d["id"]): d for d in deals}
-    deal_token_pairs = [(d, _tokenize_for_match(str(d.get("item_name") or ""))) for d in deals]
     web_candidates = web_search.get("candidates") or []
     allowed_web_urls = {
         str(c.get("url")).strip(): c
@@ -829,17 +1071,18 @@ def generate_deal_meal_plan(
             if not isinstance(raw_ing, dict):
                 continue
             ing = dict(raw_ing)
-            matched_deal = deals_by_id.get(str(ing.get("deal_id") or "").strip())
-            if not matched_deal:
-                ing_toks = _tokenize_for_match(str(ing.get("name") or ""))
-                if ing_toks:
-                    for d_obj, d_toks in deal_token_pairs:
-                        overlap = ing_toks & d_toks
-                        if (len(ing_toks) == 1 and overlap == ing_toks) or (
-                            len(ing_toks) >= 2 and (len(overlap) >= 2 or len(overlap) / len(ing_toks) >= 0.5)
-                        ):
-                            matched_deal = d_obj
-                            break
+            ing_name = str(ing.get("name") or "")
+            candidate_deal = deals_by_id.get(str(ing.get("deal_id") or "").strip())
+            # Validate LLM-proposed deal_id against the unified matcher so false links (e.g. beef broth -> ground beef) are dropped
+            matched_deal = (
+                candidate_deal
+                if candidate_deal and _score_deal_match(ing_name, str(candidate_deal.get("item_name") or "")) > 0.0
+                else None
+            )
+            if not matched_deal and ing_name.strip():
+                fallback_matches = find_matching_deals_for_item_name(ing_name, deals, max_matches=1)
+                if fallback_matches:
+                    matched_deal = fallback_matches[0]
             if matched_deal:
                 ing["deal_id"] = str(matched_deal["id"])
                 ing["deal_store"] = matched_deal.get("store")
