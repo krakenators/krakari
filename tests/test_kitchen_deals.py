@@ -283,3 +283,73 @@ def test_llm_client_routes_vision_and_extraction_models():
     assert captured_models["vision_ocr"] == "gpt-4.1-mini"
     assert captured_models["extract_metadata"] == "gpt-4o-mini"
     assert captured_models["recipe_extract"] == "gpt-4o-mini"
+
+
+def test_deal_matching_rejects_false_positives_like_beef_broth_to_ground_beef():
+    from app.services.kitchen_deals import find_matching_deals_for_item_name, generate_deal_meal_plan
+
+    ground_beef = {"id": "deal-gb", "store": "Safeway", "item_name": "Grass-Fed Ground Beef (85/15)", "sale_price": "$4.99/lb", "is_expired": False}
+    chicken_breast = {"id": "deal-cb", "store": "Safeway", "item_name": "Boneless Skinless Chicken Breasts", "sale_price": "$2.99/lb", "is_expired": False}
+    butter = {"id": "deal-bu", "store": "Costco", "item_name": "Kerrygold Pure Irish Butter", "sale_price": "$3.50 off", "is_expired": False}
+    milk = {"id": "deal-mk", "store": "Safeway", "item_name": "Organic Whole Milk (1 gallon)", "sale_price": "$3.19", "is_expired": False}
+    apple_pie = {"id": "deal-ap", "store": "Local Market", "item_name": "Fresh Baked Apple Pie", "sale_price": "$5.99", "is_expired": False}
+    tomatoes = {"id": "deal-tm", "store": "Safeway", "item_name": "Roma Tomatoes", "sale_price": "$1.29/lb", "is_expired": False}
+    garlic = {"id": "deal-gl", "store": "Safeway", "item_name": "Fresh Garlic Bulbs", "sale_price": "$0.99", "is_expired": False}
+    sourdough = {"id": "deal-sd", "store": "Safeway", "item_name": "Artisan Sourdough Loaf", "sale_price": "$3.49", "is_expired": False}
+    all_deals = [ground_beef, chicken_breast, butter, milk, apple_pie, tomatoes, garlic, sourdough]
+
+    # False positives MUST NOT match
+    assert find_matching_deals_for_item_name("beef broth", all_deals) == []
+    assert find_matching_deals_for_item_name("low sodium beef broth", all_deals) == []
+    assert find_matching_deals_for_item_name("beef stock", all_deals) == []
+    assert find_matching_deals_for_item_name("ground turkey", all_deals) == []
+    assert find_matching_deals_for_item_name("chicken broth", all_deals) == []
+    assert find_matching_deals_for_item_name("chicken thighs", all_deals) == []
+    assert find_matching_deals_for_item_name("peanut butter", all_deals) == []
+    assert find_matching_deals_for_item_name("almond milk", all_deals) == []
+    assert find_matching_deals_for_item_name("apples", all_deals) == []
+    assert find_matching_deals_for_item_name("tomato paste", all_deals) == []
+    assert find_matching_deals_for_item_name("garlic powder", all_deals) == []
+
+    # True positives MUST still match
+    assert [d["id"] for d in find_matching_deals_for_item_name("ground beef", all_deals)] == ["deal-gb"]
+    assert [d["id"] for d in find_matching_deals_for_item_name("lean ground beef", all_deals)] == ["deal-gb"]
+    assert [d["id"] for d in find_matching_deals_for_item_name("chicken breast", all_deals)] == ["deal-cb"]
+    assert [d["id"] for d in find_matching_deals_for_item_name("unsalted butter", all_deals)] == ["deal-bu"]
+    assert [d["id"] for d in find_matching_deals_for_item_name("milk", all_deals)] == ["deal-mk"]
+    assert [d["id"] for d in find_matching_deals_for_item_name("apple pies", all_deals)] == ["deal-ap"]
+    assert [d["id"] for d in find_matching_deals_for_item_name("sourdough bread", all_deals)] == ["deal-sd"]
+
+    # Meal planner MUST reject an LLM-hallucinated deal_id linking "beef broth" to "ground beef"
+    fake_router = MagicMock()
+    fake_router.extract_json.return_value = {
+        "summary": "Cozy chili night.",
+        "meals": [
+            {
+                "title": "Weeknight Beef Chili",
+                "description": "Hearty chili.",
+                "prep_time": "35 min",
+                "uses_deals": ["Grass-Fed Ground Beef"],
+                "uses_pantry": [],
+                "missing_ingredients": [
+                    {"name": "Ground Beef", "quantity": "1 lb", "section": "Meat", "deal_id": "deal-gb"},
+                    {"name": "Beef Broth", "quantity": "2 cups", "section": "Pantry", "deal_id": "deal-gb"},
+                ],
+            }
+        ],
+    }
+    with (
+        patch("app.services.kitchen_deals.get_llm_router", return_value=fake_router),
+        patch("app.services.kitchen_deals.list_deals", return_value=[ground_beef]),
+        patch("app.services.kitchen_deals.list_pantry_items", return_value=[]),
+        patch("app.services.kitchen_deals.list_recipes", return_value=[]),
+        patch("app.services.kitchen_deals._search_web_recipes", return_value={"used": False, "summary": "", "candidates": []}),
+    ):
+        plan = generate_deal_meal_plan(num_meals=1, current_user="Brett")
+
+    ings = plan["meals"][0]["missing_ingredients"]
+    assert ings[0]["name"] == "Ground Beef"
+    assert ings[0]["deal_id"] == "deal-gb"
+    assert ings[1]["name"] == "Beef Broth"
+    assert ings[1]["deal_id"] is None
+
