@@ -672,3 +672,149 @@ def test_gmail_suggestion_routes_delegate_with_user_circles():
         with pytest.raises(HTTPException) as exc:
             api_dismiss_google_suggestion("missing", user=user)
         assert exc.value.status_code == 404
+
+
+def test_gmail_sync_deduplicates_suggestions_within_same_thread():
+    from app.services.gmail_sync import _sync_gmail_for_token_pair
+
+    prof_resp = MagicMock(status_code=200)
+    prof_resp.json.return_value = {"historyId": "9200"}
+    labels_resp = MagicMock(status_code=200)
+    labels_resp.json.return_value = {"labels": []}
+    hist_resp = MagicMock(status_code=200)
+    hist_resp.json.return_value = {
+        "historyId": "9200",
+        "history": [
+            {"messagesAdded": [{"message": {"id": "m1"}}, {"message": {"id": "m2"}}]},
+        ],
+    }
+
+    meta_1 = MagicMock(status_code=200)
+    meta_1.json.return_value = {
+        "id": "m1",
+        "threadId": "shared_thr_99",
+        "labelIds": ["INBOX"],
+        "snippet": "Dentist appointment confirmed",
+        "payload": {"headers": [{"name": "From", "value": "office@dental.test"}, {"name": "Subject", "value": "Dentist Confirmation"}]},
+    }
+    meta_2 = MagicMock(status_code=200)
+    meta_2.json.return_value = {
+        "id": "m2",
+        "threadId": "shared_thr_99",
+        "labelIds": ["INBOX"],
+        "snippet": "Re: Dentist appointment confirmed",
+        "payload": {"headers": [{"name": "From", "value": "office@dental.test"}, {"name": "Subject", "value": "Re: Dentist Confirmation"}]},
+    }
+
+    row = {
+        "id": "00000000-0000-0000-0000-000000000012",
+        "username": "Brett",
+        "scope": "personal",
+        "account_email": "brett@example.com",
+        "config": {"sync_enabled": True, "sync_mode": "label_and_review", "gmail_label": "Krakari"},
+        "sync_cursor": {"history_id": "9100"},
+    }
+    inserted: list[dict] = []
+
+    with (
+        patch("app.services.gmail_sync.httpx.get", side_effect=[prof_resp, labels_resp, hist_resp, meta_1, meta_2]),
+        patch("app.services.gmail_sync._already_ingested", return_value=False),
+        patch("app.services.gmail_sync._already_suggested", return_value=False),
+        patch(
+            "app.services.gmail_sync._classify_email_relevance",
+            return_value={"relevant": True, "category": "medical", "reason": "Dental appointment"},
+        ),
+        patch("app.services.gmail_sync._insert_suggestion", side_effect=lambda **kw: inserted.append(kw) or True),
+        patch("app.services.gmail_sync._save_cursor"),
+    ):
+        res = _sync_gmail_for_token_pair("tok", row, fallback_username="Brett", force=True)
+
+    assert res["ok"] is True
+    assert res["suggested"] == 1
+    assert res["skip_reasons"] == {"duplicate_thread": 1}
+    assert len(inserted) == 1
+
+
+def test_gmail_ingest_downloads_and_queues_pdf_attachments_linked_to_parent():
+    import base64
+    from uuid import UUID
+    from app.services.gmail_sync import _ingest_gmail_full_message
+
+    pdf_bytes = b"%PDF-1.4 fake pediatric summary pdf content"
+    b64_pdf = base64.urlsafe_b64encode(pdf_bytes).decode("ascii")
+    b64_body = base64.urlsafe_b64encode(b"See attached.").decode("ascii")
+
+    full_resp = MagicMock(status_code=200)
+    full_resp.json.return_value = {
+        "id": "msg_att_1",
+        "threadId": "thr_att_1",
+        "snippet": "See attached.",
+        "payload": {
+            "mimeType": "multipart/mixed",
+            "headers": [
+                {"name": "From", "value": "clinic@pediatrics.test"},
+                {"name": "Subject", "value": "Visit Summary"},
+                {"name": "Date", "value": "Sun, 27 Dec 2026 10:00:00 -0500"},
+            ],
+            "parts": [
+                {"mimeType": "text/plain", "body": {"data": b64_body}},
+                {
+                    "mimeType": "application/pdf",
+                    "filename": "visit-summary.pdf",
+                    "body": {"attachmentId": "ATT_123", "size": 45000},
+                },
+                {
+                    "mimeType": "image/png",
+                    "filename": "sig-logo.png",
+                    "headers": [{"name": "Content-Disposition", "value": "inline"}],
+                    "body": {"attachmentId": "ATT_TINY", "size": 2048},
+                },
+            ],
+        },
+    }
+    att_resp = MagicMock(status_code=200)
+    att_resp.json.return_value = {"data": b64_pdf}
+
+    parent_id = "11111111-2222-3333-4444-555555555555"
+    captured_files: list[dict] = []
+
+    def fake_ingest_file(**kw):
+        captured_files.append(
+            {
+                "filename": kw["filename"],
+                "content_type": kw["content_type"],
+                "parent_document_id": kw["parent_document_id"],
+                "external_id": kw["external_id"],
+                "bytes": kw["file_path"].read_bytes(),
+            }
+        )
+        kw["file_path"].unlink(missing_ok=True)
+        return MagicMock(document_id="22222222-2222-3333-4444-555555555555")
+
+    with (
+        patch("app.services.gmail_sync.httpx.get", side_effect=[full_resp, att_resp]),
+        patch("app.services.gmail_sync.ingest_note", return_value=MagicMock(document_id=parent_id)) as mock_note,
+        patch("app.services.gmail_sync.ingest_file_from_path", side_effect=fake_ingest_file),
+        patch("app.services.gmail_sync._emit_domain_event"),
+    ):
+        ok, doc_id, reason = _ingest_gmail_full_message(
+            headers={"Authorization": "Bearer tok"},
+            mid="msg_att_1",
+            ext_id="gmail:msg_att_1",
+            row={"account_email": "brett@example.com"},
+            username="Brett",
+            visibility="private",
+            tags=["gmail-triaged"],
+            sync_attachments=True,
+        )
+
+    assert ok is True
+    assert doc_id == parent_id
+    assert reason == ""
+    assert mock_note.call_count == 1
+    # Only the real PDF was queued (the tiny 2 KB inline signature logo was dropped!)
+    assert len(captured_files) == 1
+    assert captured_files[0]["filename"] == "visit-summary.pdf"
+    assert captured_files[0]["parent_document_id"] == UUID(parent_id)
+    assert captured_files[0]["external_id"] == "gmail:msg_att_1:att:0"
+    assert captured_files[0]["bytes"] == pdf_bytes

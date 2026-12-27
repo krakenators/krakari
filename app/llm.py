@@ -17,6 +17,7 @@ from app.services.pii_shield import (
     PIITokenMap,
     StreamingPIIDetokenizer,
     redact_openai_messages,
+    rehydrate_json_text,
     rehydrate_value,
 )
 
@@ -689,10 +690,16 @@ class LLMClient:
         try:
             completion = self._client.chat.completions.create(**call_kwargs)
             if active_tmap is not None and active_tmap.has_tokens:
+                resp_fmt = call_kwargs.get("response_format")
+                is_json_fmt = isinstance(resp_fmt, dict) and str(resp_fmt.get("type") or "").startswith("json")
                 for choice in getattr(completion, "choices", None) or []:
                     msg = getattr(choice, "message", None)
                     if msg is not None and isinstance(getattr(msg, "content", None), str):
-                        msg.content = active_tmap.rehydrate(msg.content)
+                        msg.content = (
+                            rehydrate_json_text(msg.content, active_tmap)
+                            if is_json_fmt
+                            else active_tmap.rehydrate(msg.content)
+                        )
             elapsed = time.perf_counter() - start
             in_tok, out_tok, reason_tok = extract_usage_tokens(getattr(completion, "usage", None))
             model_used = getattr(completion, "model", None) or kwargs.get("model") or self.model

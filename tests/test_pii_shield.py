@@ -546,3 +546,69 @@ def test_admin_pii_shield_config_endpoints_require_admin():
     with pytest.raises(HTTPException) as exc3:
         api_update_pii_shield_config(PIIShieldConfigUpdate(categories={"bogus_key": True}), user=admin)
     assert exc3.value.status_code == 422
+
+
+def test_rehydrate_json_text_preserves_valid_json_with_newlines_and_quotes():
+    import json
+    from app.services.pii_shield import PIITokenMap, rehydrate_json_text
+
+    tmap = PIITokenMap()
+    tok_addr = tmap.token_for("ADDR", '1234 Oak Street\nSuite "200"\tSacramento, CA')
+    raw_json = json.dumps({"title": "Clinic Receipt", "summary": f"Located at {tok_addr}", "events": []})
+
+    rehydrated_json = rehydrate_json_text(raw_json, tmap)
+    parsed = json.loads(rehydrated_json)
+    assert parsed["summary"] == 'Located at 1234 Oak Street\nSuite "200"\tSacramento, CA'
+
+    # Even malformed/fenced fallback stays JSON-escaped
+    fenced = f'```json\n{{"addr": "{tok_addr}"}}\n```'
+    rehydrated_fenced = rehydrate_json_text(fenced, tmap)
+    assert '\\nSuite \\"200\\"\\tSacramento, CA' in rehydrated_fenced
+
+
+def test_street_address_regex_does_not_bleed_across_newlines():
+    from app.services.pii_shield import redact_text
+
+    sample = "1234 Oak Street\nSuite 200\nDate: 2026-12-27"
+    redacted, tmap = redact_text(sample, categories={"street_addresses": True})
+    assert "\n" in redacted
+    for original in tmap._reverse.values():
+        assert "\n" not in original
+
+
+def test_llm_create_completion_uses_json_safe_rehydration_for_json_response_format():
+    import json
+    from types import SimpleNamespace
+    from app.llm import LLMClient
+
+    client = LLMClient.__new__(LLMClient)
+    client.model = "gemini-test"
+    client.extraction_model = "gemini-test"
+
+    tmap = PIITokenMap()
+    tok = tmap.token_for("ADDR", "742 Evergreen Terrace\nApt 2B")
+    fake_completion = SimpleNamespace(
+        model="gemini-test",
+        usage=None,
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content=json.dumps({"title": "Visit", "summary": f"At {tok}"})
+                )
+            )
+        ],
+    )
+    client._client = SimpleNamespace(
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **_kw: fake_completion)),
+    )
+
+    out = client._create_completion(
+        "extract_metadata",
+        token_map=tmap,
+        model="gemini-test",
+        response_format={"type": "json_object"},
+        messages=[{"role": "user", "content": "test"}],
+    )
+    parsed = json.loads(out.choices[0].message.content)
+    assert parsed["summary"] == "At 742 Evergreen Terrace\nApt 2B"

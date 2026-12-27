@@ -332,12 +332,12 @@ _ADDR_STOP_WORDS_RE = (
 )
 _STREET_WORD_RE = rf"(?!\d+\b)(?!{_ADDR_STOP_WORDS_RE}\b)[A-Za-z0-9][A-Za-z0-9'.-]*"
 _STREET_ADDR_RE = re.compile(
-    rf"(?i)\b(?P<num>\d{{1,6}}[A-Za-z]?)\s+"
-    rf"(?P<name>(?:(?:North|South|East|West|NE|NW|SE|SW|[NSEW]\.?)\s+)?(?:{_STREET_WORD_RE}\s+){{1,4}})"
+    rf"(?i)\b(?P<num>\d{{1,6}}[A-Za-z]?)[ \t]+"
+    rf"(?P<name>(?:(?:North|South|East|West|NE|NW|SE|SW|[NSEW]\.?)[ \t]+)?(?:{_STREET_WORD_RE}[ \t]+){{1,4}})"
     rf"(?P<suffix>{_STREET_SUFFIX_PATTERN})(?![A-Za-z0-9])"
-    rf"(?:\s+(?:NE|NW|SE|SW|[NSEW]\.?)\b)?"
-    rf"(?:,?\s*(?:Apt\.?|Apartment|Unit|Ste\.?|Suite|Bldg\.?|Building|#)\s*[A-Za-z0-9-]+)?"
-    rf"(?P<csz>,\s*[A-Za-z][A-Za-z .'-]{{1,30}},\s*[A-Za-z]{{2}}(?:\s+\d{{5}}(?:-\d{{4}})?)?)?"
+    rf"(?:[ \t]+(?:NE|NW|SE|SW|[NSEW]\.?)\b)?"
+    rf"(?:,?[ \t]*(?:Apt\.?|Apartment|Unit|Ste\.?|Suite|Bldg\.?|Building|#)[ \t]*[A-Za-z0-9-]+)?"
+    rf"(?P<csz>,[ \t]*[A-Za-z][A-Za-z .'-]{{1,30}},[ \t]*[A-Za-z]{{2}}(?:[ \t]+\d{{5}}(?:-\d{{4}})?)?)?"
 )
 _ADDR_STOP_WORDS = frozenset(
     {
@@ -730,8 +730,35 @@ def rehydrate_value(value: Any, token_map: PIITokenMap | None) -> Any:
     if isinstance(value, tuple):
         return tuple(rehydrate_value(item, token_map) for item in value)
     if isinstance(value, dict):
-        return {k: rehydrate_value(v, token_map) for k, v in value.items()}
+        return {
+            (token_map.rehydrate(k) if isinstance(k, str) else k): rehydrate_value(v, token_map)
+            for k, v in value.items()
+        }
     return value
+
+
+def rehydrate_json_text(text: str, token_map: PIITokenMap | None) -> str:
+    """Rehydrate PII placeholders inside a JSON string without breaking JSON syntax.
+
+    When a tokenized PII value contains newlines, quotes, tabs, or backslashes, raw string
+    substitution produces invalid JSON control characters. Parsing JSON first and rehydrating
+    decoded strings guarantees syntactically valid JSON output.
+    """
+    if not text or token_map is None or not token_map.has_tokens:
+        return text
+    stripped = text.strip()
+    try:
+        parsed = json.loads(stripped)
+    except Exception:
+        # Fallback: JSON-string-escape each substituted value so embedded control chars/quotes stay valid
+        out = text
+        for placeholder, original in token_map._reverse.items():
+            if placeholder in out:
+                escaped = json.dumps(original, ensure_ascii=False)[1:-1]
+                out = out.replace(placeholder, escaped)
+        return out
+    rehydrated = rehydrate_value(parsed, token_map)
+    return json.dumps(rehydrated, ensure_ascii=False)
 
 
 class StreamingPIIDetokenizer:
