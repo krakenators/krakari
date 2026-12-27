@@ -29,8 +29,11 @@ import html as _html
 import json
 import logging
 import re
+import tempfile
 from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx
 
@@ -50,13 +53,15 @@ from app.services.google_connector import (
     build_gmail_message_url,
 )
 from app.services.household import shared_circles_for_sql
-from app.services.ingest import ingest_note
+from app.services.ingest import ingest_file_from_path, ingest_note
 
 logger = logging.getLogger(__name__)
 
 GOOGLE_GMAIL_API = "https://gmail.googleapis.com/gmail/v1"
 MAX_MESSAGES_PER_SYNC = 15
 MIN_ATTACHMENT_BYTES = 15 * 1024  # Ignore < 15 KiB inline signature icons/pixels
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024  # Match Gmail's 25 MiB attachment cap
+MAX_ATTACHMENTS_PER_EMAIL = 5
 MAX_EMAIL_BODY_CHARS = 16_000
 
 _SYSTEM_SKIP_LABELS = {"DRAFT", "SPAM", "TRASH"}
@@ -132,7 +137,58 @@ def should_keep_attachment(part: dict[str, Any]) -> bool:
         return False
     if mime.startswith("image/") and size < MIN_ATTACHMENT_BYTES:
         return False
-    return mime == "application/pdf" or mime.startswith(("image/", "text/"))
+    if size > MAX_ATTACHMENT_BYTES:
+        return False
+    if mime == "application/pdf" or mime.startswith(("image/", "text/")):
+        return True
+    # Some mailers label PDFs or images as application/octet-stream
+    return filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp", ".txt", ".csv"))
+
+
+def _collect_kept_attachments(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Recursively collect attachment MIME parts that pass `should_keep_attachment`."""
+    found: list[dict[str, Any]] = []
+
+    def _walk(node: dict[str, Any]) -> None:
+        if len(found) >= MAX_ATTACHMENTS_PER_EMAIL:
+            return
+        if should_keep_attachment(node):
+            found.append(node)
+        for child in node.get("parts") or []:
+            _walk(child)
+
+    _walk(payload or {})
+    return found
+
+
+def _download_gmail_attachment_bytes(
+    headers: dict[str, str],
+    mid: str,
+    part: dict[str, Any],
+) -> bytes | None:
+    body = part.get("body") or {}
+    inline_data = body.get("data")
+    raw_b64 = inline_data
+    if not raw_b64:
+        att_id = str(body.get("attachmentId") or "").strip()
+        if not att_id:
+            return None
+        resp = httpx.get(
+            f"{GOOGLE_GMAIL_API}/users/me/messages/{mid}/attachments/{att_id}",
+            headers=headers,
+            timeout=20.0,
+            follow_redirects=False,
+        )
+        if resp.status_code >= 400:
+            return None
+        raw_b64 = resp.json().get("data")
+    if not raw_b64:
+        return None
+    padded = str(raw_b64) + "=" * (-len(str(raw_b64)) % 4)
+    decoded = base64.urlsafe_b64decode(padded)
+    if len(decoded) > MAX_ATTACHMENT_BYTES:
+        return None
+    return decoded
 
 
 def _extract_headers_map(payload: dict[str, Any]) -> dict[str, str]:
@@ -163,16 +219,32 @@ def _already_ingested(external_id: str) -> bool:
     return row is not None
 
 
-def _already_suggested(external_id: str, owner_user: str) -> bool:
+def _already_suggested(
+    external_id: str,
+    owner_user: str,
+    *,
+    thread_id: str | None = None,
+) -> bool:
     with get_conn() as conn:
-        row = conn.execute(
-            """
-            SELECT 1 FROM gmail_sync_suggestions
-            WHERE external_id = %s AND lower(owner_user) = lower(%s)
-            LIMIT 1
-            """,
-            (external_id, owner_user),
-        ).fetchone()
+        if thread_id:
+            row = conn.execute(
+                """
+                SELECT 1 FROM gmail_sync_suggestions
+                WHERE lower(owner_user) = lower(%s)
+                  AND (external_id = %s OR thread_id = %s)
+                LIMIT 1
+                """,
+                (owner_user, external_id, thread_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT 1 FROM gmail_sync_suggestions
+                WHERE external_id = %s AND lower(owner_user) = lower(%s)
+                LIMIT 1
+                """,
+                (external_id, owner_user),
+            ).fetchone()
     return row is not None
 
 
@@ -303,8 +375,9 @@ def _ingest_gmail_full_message(
     username: str,
     visibility: str,
     tags: list[str] | None = None,
+    sync_attachments: bool = True,
 ) -> tuple[bool, str | None, str]:
-    """Fetch full Gmail message and ingest via `ingest_note`. Returns `(ok, document_id, skip_reason)`."""
+    """Fetch full Gmail message (+ real PDF/image attachments) and ingest into Vault."""
     msg_resp = httpx.get(
         f"{GOOGLE_GMAIL_API}/users/me/messages/{mid}",
         headers=headers,
@@ -323,14 +396,19 @@ def _ingest_gmail_full_message(
     msg_date = hdrs.get("Date") or ""
     snippet = _html.unescape(str(msg_json.get("snippet") or ""))
     body_text = strip_reply_quotes(_extract_plain_text(payload) or snippet)
-    if len(body_text.strip()) < 20:
+    kept_attachments = _collect_kept_attachments(payload) if sync_attachments else []
+    if len(body_text.strip()) < 20 and not kept_attachments:
         return False, None, "empty_or_too_short"
 
     gmail_url = build_gmail_message_url(
         str(msg_json.get("threadId") or mid),
         row.get("account_email"),
     )
-    note_text = f"Email from {sender}\nSubject: {subject}\nDate: {msg_date}\n\n{body_text}"
+    att_note = ""
+    if kept_attachments:
+        att_names = ", ".join(str(p.get("filename") or "attachment") for p in kept_attachments)
+        att_note = f"\nAttachments: {att_names}"
+    note_text = f"Email from {sender}\nSubject: {subject}\nDate: {msg_date}{att_note}\n\n{body_text or '(See attached file)'}"
     res = ingest_note(
         NoteIngestRequest(
             title=f"Email: {subject[:120]}",
@@ -344,13 +422,57 @@ def _ingest_gmail_full_message(
         )
     )
     doc_id = str(getattr(res, "document_id", "") or "")
+    parent_uuid: UUID | None = None
+    if doc_id:
+        try:
+            parent_uuid = UUID(doc_id)
+        except ValueError:
+            parent_uuid = None
+
+    # Download & queue kept PDF/image/text attachments linked to the parent email document
+    for att_idx, part in enumerate(kept_attachments):
+        filename = Path(str(part.get("filename") or f"attachment-{att_idx + 1}")).name[:180]
+        mime = str(part.get("mimeType") or "application/octet-stream").lower()
+        try:
+            raw_bytes = _download_gmail_attachment_bytes(headers, mid, part)
+            if not raw_bytes:
+                continue
+            suffix = Path(filename).suffix[:16]
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(raw_bytes)
+                tmp_path = Path(tmp.name)
+            ingest_file_from_path(
+                file_path=tmp_path,
+                filename=filename,
+                content_type=mime,
+                size_bytes=len(raw_bytes),
+                ingested_by=username,
+                title=f"{filename} — {subject[:80]}",
+                caption=f"Attachment from email '{subject[:120]}' sent by {sender} on {msg_date}",
+                visibility=visibility,
+                owner_user=username,
+                external_source="gmail",
+                external_id=f"{ext_id}:att:{att_idx}",
+                external_url=gmail_url,
+                parent_document_id=parent_uuid,
+                priority=2,
+                cleanup_file=True,
+            )
+        except Exception:
+            logger.warning("Failed to ingest Gmail attachment %s for message %s", filename, mid, exc_info=True)
+
     _emit_domain_event(
         event_type="capture.received",
         aggregate_type="document",
         aggregate_id=doc_id,
         owner_user=username,
         visibility=visibility,
-        payload={"source": "gmail", "external_id": ext_id, "subject": subject[:120]},
+        payload={
+            "source": "gmail",
+            "external_id": ext_id,
+            "subject": subject[:120],
+            "attachments": len(kept_attachments),
+        },
     )
     return True, doc_id, ""
 
@@ -553,9 +675,11 @@ def _sync_gmail_for_token_pair(
     suggested = 0
     skipped = 0
     skip_reasons: dict[str, int] = {}
+    seen_threads_in_batch: set[str] = set()
     default_vis = "private" if row_scope == "personal" else row_scope
     visibility = str(cfg.get("default_visibility") or default_vis)
     drop_promos = bool(cfg.get("drop_promotions", True))
+    sync_attachments = bool(cfg.get("sync_attachments", True))
 
     def _bump_skip(reason_key: str) -> None:
         nonlocal skipped
@@ -597,6 +721,7 @@ def _sync_gmail_for_token_pair(
         hdrs = _extract_headers_map(payload)
         labels = list(meta_json.get("labelIds") or [])
         labels_upper = {str(lbl).upper() for lbl in labels}
+        thread_id = str(meta_json.get("threadId") or mid)
 
         is_vip_labeled = bool(label_id and label_id in labels)
 
@@ -615,10 +740,12 @@ def _sync_gmail_for_token_pair(
                 username=username,
                 visibility=visibility,
                 tags=["gmail-labeled"],
+                sync_attachments=sync_attachments,
             )
             if ok:
                 ingested += 1
                 daily_count += 1
+                seen_threads_in_batch.add(thread_id)
             else:
                 _bump_skip(fail_reason or "ingest_skipped")
             continue
@@ -648,7 +775,11 @@ def _sync_gmail_for_token_pair(
         msg_date = hdrs.get("Date") or ""
         snippet = _html.unescape(str(meta_json.get("snippet") or ""))
 
-        if sync_mode == "label_and_review" and _already_suggested(ext_id, username):
+        if thread_id in seen_threads_in_batch:
+            _bump_skip("duplicate_thread")
+            continue
+
+        if sync_mode == "label_and_review" and _already_suggested(ext_id, username, thread_id=thread_id):
             _bump_skip("already_suggested")
             continue
 
@@ -670,15 +801,16 @@ def _sync_gmail_for_token_pair(
                 username=username,
                 visibility=visibility,
                 tags=["gmail-auto", triage_cat],
+                sync_attachments=sync_attachments,
             )
             if ok:
                 ingested += 1
                 daily_count += 1
+                seen_threads_in_batch.add(thread_id)
             else:
                 _bump_skip(fail_reason or "ingest_skipped")
         else:
             # Default: `label_and_review` -> store lightweight 1-tap suggestion (no body stored!)
-            thread_id = str(meta_json.get("threadId") or mid)
             gmail_url = build_gmail_message_url(thread_id, row.get("account_email"))
             inserted = _insert_suggestion(
                 connector_id=str(row["id"]) if row.get("id") else None,
@@ -700,6 +832,7 @@ def _sync_gmail_for_token_pair(
             if inserted:
                 suggested += 1
                 daily_count += 1
+                seen_threads_in_batch.add(thread_id)
             else:
                 _bump_skip("already_suggested")
 
@@ -784,28 +917,37 @@ def list_pending_gmail_suggestions(
         logger.debug("gmail_sync_suggestions query unavailable", exc_info=True)
         return []
 
-    return [
-        {
-            "id": str(r["id"]),
-            "connector_id": str(r["connector_id"]) if r.get("connector_id") else None,
-            "owner_user": r["owner_user"],
-            "visibility": r["visibility"],
-            "account_email": r.get("account_email"),
-            "account_label": r.get("account_label"),
-            "message_id": r["message_id"],
-            "thread_id": r.get("thread_id"),
-            "external_url": r.get("external_url"),
-            "sender": r.get("sender") or "",
-            "subject": r.get("subject") or "(No Subject)",
-            "message_date": r.get("message_date") or "",
-            "snippet": r.get("snippet") or "",
-            "triage_category": r.get("triage_category") or "other",
-            "triage_reason": r.get("triage_reason") or "",
-            "status": r["status"],
-            "created_at": r["created_at"].isoformat() if isinstance(r.get("created_at"), datetime) else None,
-        }
-        for r in rows
-    ]
+    out: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for r in rows:
+        acct_key = str(r.get("account_email") or r["owner_user"] or "").strip().lower()
+        dedupe_ref = str(r.get("thread_id") or r["external_id"] or r["id"]).strip()
+        key = (acct_key, dedupe_ref)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        out.append(
+            {
+                "id": str(r["id"]),
+                "connector_id": str(r["connector_id"]) if r.get("connector_id") else None,
+                "owner_user": r["owner_user"],
+                "visibility": r["visibility"],
+                "account_email": r.get("account_email"),
+                "account_label": r.get("account_label"),
+                "message_id": r["message_id"],
+                "thread_id": r.get("thread_id"),
+                "external_url": r.get("external_url"),
+                "sender": r.get("sender") or "",
+                "subject": r.get("subject") or "(No Subject)",
+                "message_date": r.get("message_date") or "",
+                "snippet": r.get("snippet") or "",
+                "triage_category": r.get("triage_category") or "other",
+                "triage_reason": r.get("triage_reason") or "",
+                "status": r["status"],
+                "created_at": r["created_at"].isoformat() if isinstance(r.get("created_at"), datetime) else None,
+            }
+        )
+    return out
 
 
 def _load_accessible_suggestion(
@@ -857,6 +999,8 @@ def approve_gmail_suggestion(
         raise ValueError("Connected Google account is unavailable or needs reconnection.")
 
     access_token, row = token_pair
+    row_scope = str(row.get("scope") or "personal").strip().lower()
+    cfg = _merge_config("google", row.get("config"), scope=row_scope)
     headers = {"Authorization": f"Bearer {access_token}"}
     tags = ["gmail-triaged"]
     if sug.get("triage_category") and sug["triage_category"] != "other":
@@ -870,6 +1014,7 @@ def approve_gmail_suggestion(
         username=username,
         visibility=str(sug["visibility"] or "private"),
         tags=tags,
+        sync_attachments=bool(cfg.get("sync_attachments", True)),
     )
     if not ok:
         raise ValueError(f"Could not save email from Gmail ({fail_reason or 'unavailable'}).")
@@ -883,8 +1028,14 @@ def approve_gmail_suggestion(
                 acted_by = %s,
                 acted_at = now()
             WHERE id = %s::uuid
+               OR (
+                   status = 'pending'
+                   AND thread_id IS NOT NULL
+                   AND thread_id = %s
+                   AND lower(owner_user) = lower(%s)
+               )
             """,
-            (doc_id or None, username, str(suggestion_id)),
+            (doc_id or None, username, str(suggestion_id), sug.get("thread_id"), sug["owner_user"]),
         )
         conn.commit()
     return {"ok": True, "document_id": doc_id, "subject": sug["subject"]}
@@ -896,7 +1047,7 @@ def dismiss_gmail_suggestion(
     username: str,
     user_circles: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Dismiss a pending Gmail suggestion so it will not be re-suggested."""
+    """Dismiss a pending Gmail suggestion (and any duplicate sibling messages in the same thread)."""
     sug = _load_accessible_suggestion(suggestion_id, username, user_circles)
     if not sug:
         raise ValueError("Gmail suggestion not found.")
@@ -908,8 +1059,14 @@ def dismiss_gmail_suggestion(
                 acted_by = %s,
                 acted_at = now()
             WHERE id = %s::uuid
+               OR (
+                   status = 'pending'
+                   AND thread_id IS NOT NULL
+                   AND thread_id = %s
+                   AND lower(owner_user) = lower(%s)
+               )
             """,
-            (username, str(suggestion_id)),
+            (username, str(suggestion_id), sug.get("thread_id"), sug["owner_user"]),
         )
         conn.commit()
     return {"ok": True, "dismissed": True}
