@@ -165,6 +165,7 @@ class CaptureDomainSpec:
     explicit_categories: tuple[str, ...] = ()
     keyword_pattern: re.Pattern[str] | None = None
     keyword_reason: str = ""
+    classifier_rules: tuple[str, ...] = ()
     handler: Callable[[CaptureContext], CaptureOutcome] | None = None
     chat_cta_markdown: str = ""
 
@@ -241,6 +242,15 @@ class CaptureDomainRegistry:
             f"- `{spec.domain}` ({spec.label}): {spec.description}"
             for spec in self._specs.values()
         )
+
+    def classifier_prompt_rules(self) -> str:
+        rules: list[str] = []
+        for spec in self._specs.values():
+            for rule in spec.classifier_rules:
+                cleaned = rule.strip()
+                if cleaned:
+                    rules.append(cleaned if cleaned.startswith("-") else f"- {cleaned}")
+        return "\n".join(rules)
 
     def dispatch(self, domain: str, ctx: CaptureContext) -> CaptureOutcome:
         key = (domain or "household").strip().lower()

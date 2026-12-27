@@ -1595,7 +1595,7 @@ def capture_in_thread(
 
     # Synchronous chat wrapper: delegates classification, Domain Access Policy clamping,
     # and domain-handler execution to the single unified `dispatch_capture()` core.
-    from app.services.smart_capture import dispatch_capture
+    from app.services.capture_router import dispatch_capture
 
     batch_id: str | None = None
     if effective_attachments:

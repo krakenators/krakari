@@ -37,9 +37,11 @@ from uuid import UUID
 
 import httpx
 
+from app.config import get_settings
 from app.db import get_conn
 from app.llm import get_llm_client
 from app.schemas import NoteIngestRequest
+from app.services.capture_router import route_headless_capture
 from app.services.connectors import (
     _merge_config,
     get_valid_access_token,
@@ -54,7 +56,8 @@ from app.services.google_connector import (
 )
 from app.services.household import resolve_user_circles, shared_circles_for_sql
 from app.services.ingest import ingest_file_from_path, ingest_note
-from app.services.smart_capture import route_headless_capture
+from app.services.smart_capture import enqueue_headless_smart_capture
+from app.storage import get_storage
 
 logger = logging.getLogger(__name__)
 
@@ -378,6 +381,8 @@ def _ingest_gmail_full_message(
     tags: list[str] | None = None,
     sync_attachments: bool = True,
     user_circles: list[str] | None = None,
+    defer_heavy_to_worker: bool = False,
+    suggestion_id: str | None = None,
 ) -> tuple[bool, str | None, str]:
     """Fetch full Gmail message (+ real PDF/image attachments) and route through Smart Capture."""
     msg_resp = httpx.get(
@@ -445,24 +450,55 @@ def _ingest_gmail_full_message(
         except Exception:
             resolved_circles = ["household"]
 
-    routed = route_headless_capture(
-        owner_user=username,
-        visibility=visibility,
-        user_circles=resolved_circles,
-        title=f"Email: {subject[:120]}",
-        caption=f"Email '{subject[:120]}' from {sender}",
-        text=note_text,
-        tags=list(tags or []),
-        attachments=staged_attachments,
-        external_source="gmail",
-        external_id=ext_id,
-        external_url=gmail_url,
-        priority=2,
-        allow_text_classification=True,
-        notify_deal_matches=True,
-        note_ingester=ingest_note,
-        file_ingester=ingest_file_from_path,
-    )
+    if (
+        defer_heavy_to_worker
+        and staged_attachments
+        and get_settings().use_async_worker_queue
+        and get_storage().enabled
+    ):
+        try:
+            routed = enqueue_headless_smart_capture(
+                owner_user=username,
+                visibility=visibility,
+                user_circles=resolved_circles,
+                title=f"Email: {subject[:120]}",
+                caption=f"Email '{subject[:120]}' from {sender}",
+                text=note_text,
+                tags=list(tags or []),
+                attachments=staged_attachments,
+                external_source="gmail",
+                external_id=ext_id,
+                external_url=gmail_url,
+                priority=1,
+                allow_text_classification=True,
+                notify_deal_matches=True,
+                suggestion_id=suggestion_id,
+            )
+        finally:
+            for att in staged_attachments:
+                try:
+                    Path(att["file_path"]).unlink(missing_ok=True)
+                except OSError:
+                    pass
+    else:
+        routed = route_headless_capture(
+            owner_user=username,
+            visibility=visibility,
+            user_circles=resolved_circles,
+            title=f"Email: {subject[:120]}",
+            caption=f"Email '{subject[:120]}' from {sender}",
+            text=note_text,
+            tags=list(tags or []),
+            attachments=staged_attachments,
+            external_source="gmail",
+            external_id=ext_id,
+            external_url=gmail_url,
+            priority=2,
+            allow_text_classification=True,
+            notify_deal_matches=True,
+            note_ingester=ingest_note,
+            file_ingester=ingest_file_from_path,
+        )
     doc_id = str(routed.get("document_id") or "")
     routed_domain = str(routed.get("domain") or "household")
     routed_vis = str(routed.get("visibility") or visibility)
@@ -1023,6 +1059,8 @@ def approve_gmail_suggestion(
         tags=tags,
         sync_attachments=bool(cfg.get("sync_attachments", True)),
         user_circles=user_circles,
+        defer_heavy_to_worker=True,
+        suggestion_id=str(suggestion_id),
     )
     if not ok:
         raise ValueError(f"Could not save email from Gmail ({fail_reason or 'unavailable'}).")

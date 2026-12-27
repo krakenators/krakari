@@ -136,7 +136,7 @@ def test_process_smart_capture_routes_circular_and_updates_chat_message(tmp_path
         patch("app.services.smart_capture.get_storage", return_value=mock_storage),
         patch("app.services.smart_capture.update_document_progress"),
         patch(
-            "app.services.smart_capture.classify_capture_input",
+            "app.services.capture_router.classify_capture_input",
             return_value=ClassificationResult(domain="kitchen_deals", confidence=0.95, method="llm"),
         ),
         patch("app.services.kitchen_deals.ingest_circular_deals", return_value=fake_circular),
@@ -295,7 +295,7 @@ def test_route_headless_capture_routes_circular_deals_recipes_and_clamps_domain_
     mock_file = MagicMock()
     with (
         patch("app.services.kitchen_deals.ingest_circular_deals", return_value=fake_circular) as mock_deals,
-        patch("app.services.smart_capture._record_headless_deals_receipt", return_value="receipt-doc-1"),
+        patch("app.services.kitchen_deals._record_headless_deals_receipt", return_value="receipt-doc-1"),
     ):
         res_deals = route_headless_capture(
             owner_user="Brett",
@@ -334,7 +334,7 @@ def test_route_headless_capture_routes_circular_deals_recipes_and_clamps_domain_
         return MagicMock(document_id="recipe-doc-1")
 
     with patch(
-        "app.services.smart_capture.classify_capture_input",
+        "app.services.capture_router.classify_capture_input",
         return_value=ClassificationResult(domain="kitchen", confidence=0.92, method="llm", reason="Recipe email"),
     ):
         res_recipe = route_headless_capture(
@@ -360,7 +360,7 @@ def test_route_headless_capture_routes_circular_deals_recipes_and_clamps_domain_
 
     with (
         patch(
-            "app.services.smart_capture.classify_capture_input",
+            "app.services.capture_router.classify_capture_input",
             return_value=ClassificationResult(domain="finance", confidence=0.95, method="llm", reason="Bank statement"),
         ),
         patch(
@@ -413,10 +413,16 @@ def test_custom_capture_domain_plugin_registers_classifier_and_handler_with_zero
         policy_domain="household",
         keyword_pattern=re.compile(r"\bextended\s+warranty\s+certificate\b", re.IGNORECASE),
         keyword_reason="Matched warranty certificate keyword",
+        classifier_rules=("Extended warranty registration certificates -> `warranties_custom`.",),
         handler=fake_warranty_handler,
     )
     capture_domain_registry.register(spec)
     try:
+        from app.services.input_classifier import _build_classifier_system_prompt
+
+        prompt = _build_classifier_system_prompt()
+        assert "Extended warranty registration certificates -> `warranties_custom`." in prompt
+
         cls = classify_capture_input(title="Extended Warranty Certificate — Bosch Dishwasher")
         assert cls.domain == "warranties_custom"
         assert cls.method == "keyword"
@@ -436,5 +442,119 @@ def test_custom_capture_domain_plugin_registers_classifier_and_handler_with_zero
         assert len(handled) == 1
     finally:
         capture_domain_registry.unregister("warranties_custom")
+
+
+def test_dispatch_capture_cleans_up_temp_files_even_when_handler_raises(tmp_path: Path):
+    import pytest
+    from app.registries import CaptureDomainSpec, capture_domain_registry
+    from app.services.capture_router import dispatch_capture
+
+    temp_pdf = tmp_path / "leaky-upload.pdf"
+    temp_pdf.write_bytes(b"%PDF-1.4 payload")
+
+    def boom_handler(_ctx):
+        raise RuntimeError("simulated domain handler failure")
+
+    capture_domain_registry.register(
+        CaptureDomainSpec(
+            domain="boom_domain",
+            label="Boom",
+            description="Test failing handler",
+            handler=boom_handler,
+        )
+    )
+    try:
+        with pytest.raises(RuntimeError, match="simulated domain handler failure"):
+            dispatch_capture(
+                owner_user="Brett",
+                explicit_domain="boom_domain",
+                attachments=[{"file_path": temp_pdf, "filename": temp_pdf.name, "content_type": "application/pdf"}],
+                cleanup_attachments=True,
+            )
+        assert not temp_pdf.exists()
+    finally:
+        capture_domain_registry.unregister("boom_domain")
+
+
+def test_enqueue_headless_smart_capture_and_process_updates_suggestion_without_chat_messages(tmp_path: Path):
+    from app.services.capture_router import CaptureOutcome
+    from app.services.smart_capture import enqueue_headless_smart_capture, process_smart_capture
+
+    pdf = tmp_path / "costco-flyer.pdf"
+    pdf.write_bytes(b"%PDF-1.4 costco deals")
+    tracking_id = uuid4()
+    suggestion_id = uuid4()
+    final_doc_id = uuid4()
+    executed_sql: list[str] = []
+
+    mock_storage = MagicMock()
+    mock_storage.enabled = True
+    mock_storage.upload_file_path.return_value = ("family-docs", "dev/uploads/costco-flyer.pdf")
+    mock_storage.download_to_path.side_effect = lambda b, k, dest: Path(dest).write_bytes(b"%PDF-1.4 costco deals")
+
+    stored_payload: dict = {}
+
+    @contextmanager
+    def fake_conn():
+        conn = MagicMock()
+
+        def _exec(sql, params=None):
+            executed_sql.append(sql)
+            cur = MagicMock()
+            if "INSERT INTO documents" in sql:
+                import json as _json
+
+                stored_payload.update(_json.loads(params[-1])["smart_capture"])
+                cur.fetchone.return_value = {"id": tracking_id}
+            elif "SELECT id, title, metadata FROM documents" in sql:
+                cur.fetchone.return_value = {
+                    "id": tracking_id,
+                    "title": "Email: Costco Deals",
+                    "metadata": {"smart_capture": stored_payload},
+                }
+            return cur
+
+        conn.execute.side_effect = _exec
+        yield conn
+
+    fake_outcome = CaptureOutcome(
+        domain="kitchen_deals",
+        visibility="household",
+        document_id=str(final_doc_id),
+        title="Costco Circular (14 deals)",
+        summary="Extracted 14 deals from Costco",
+        category="kitchen_deals",
+    )
+
+    with (
+        patch("app.services.smart_capture.get_storage", return_value=mock_storage),
+        patch("app.services.smart_capture.get_conn", fake_conn),
+        patch("app.services.smart_capture.enqueue_ingest_job") as mock_enq,
+        patch("app.services.smart_capture.update_document_progress"),
+        patch("app.services.smart_capture.dispatch_capture", return_value=fake_outcome) as mock_dispatch,
+        patch("app.services.smart_capture._update_chat_assistant_message") as mock_chat_upd,
+    ):
+        enq_res = enqueue_headless_smart_capture(
+            owner_user="Brett",
+            visibility="household",
+            title="Email: Costco Deals",
+            text="Costco coupon book attached",
+            attachments=[{"file_path": pdf, "filename": pdf.name, "content_type": "application/pdf"}],
+            external_source="gmail",
+            external_id="gmail:m_costco",
+            suggestion_id=str(suggestion_id),
+        )
+        assert enq_res["ok"] is True
+        assert enq_res["queued"] is True
+        assert enq_res["document_id"] == str(tracking_id)
+        assert mock_enq.called
+        assert not any("chat_messages" in s for s in executed_sql)
+
+        proc_res = process_smart_capture(tracking_id)
+
+    assert proc_res.status == "processed"
+    assert mock_dispatch.called
+    assert not mock_chat_upd.called
+    assert any("UPDATE gmail_sync_suggestions" in s for s in executed_sql)
 
 
