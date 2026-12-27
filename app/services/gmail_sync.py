@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 GOOGLE_GMAIL_API = "https://gmail.googleapis.com/gmail/v1"
 MAX_MESSAGES_PER_SYNC = 15
 MIN_ATTACHMENT_BYTES = 15 * 1024  # Ignore < 15 KiB inline signature icons/pixels
-MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024  # 15 MiB per attachment safety cap
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024  # Match Gmail's 25 MiB attachment cap
 MAX_ATTACHMENTS_PER_EMAIL = 5
 MAX_EMAIL_BODY_CHARS = 16_000
 
