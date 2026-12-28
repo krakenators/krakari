@@ -37,10 +37,10 @@ def _make_fake_ingest(visibility: str = "household", title: str = "Test Note") -
 
 def _make_mutating_mcp_tool(raw_name: str = "send_gmail_message") -> DiscoveredMCPTool:
     return DiscoveredMCPTool(
-        server_name="google_brett",
+        server_name="google_alex",
         server_label="Alex's Google",
         raw_name=raw_name,
-        namespaced_name=f"google_brett__{raw_name}",
+        namespaced_name=f"google_alex__{raw_name}",
         description="Send an email via Gmail",
         input_schema={"type": "object", "properties": {"to": {"type": "string"}, "subject": {"type": "string"}}},
         requires_confirmation=True,
@@ -169,7 +169,7 @@ def test_non_tainted_turn_allows_household_save_note_and_clean_mcp() -> None:
     assert d_note.decision == "allow"
 
     # Normal MCP write is allowed without elevated_risk flag
-    d_mcp = engine.evaluate_before("google_brett__create_event", {"summary": "Roofing"}, is_mcp_mutating=True)
+    d_mcp = engine.evaluate_before("google_alex__create_event", {"summary": "Roofing"}, is_mcp_mutating=True)
     assert d_mcp.allowed is True
     assert d_mcp.decision == "allow"
     assert d_mcp.elevated_risk is False
@@ -193,7 +193,7 @@ def test_tainted_turn_flags_mcp_mutating_action_with_elevated_risk() -> None:
     assert trace.tainted_scopes == {"health", "private"}
 
     decision = engine.evaluate_before(
-        "google_brett__send_gmail_message",
+        "google_alex__send_gmail_message",
         {"to": "external@example.com", "subject": "Update"},
         is_mcp_mutating=True,
     )
@@ -232,7 +232,7 @@ def test_velocity_cap_blocks_sixth_db_mutation_and_fourth_mcp_action() -> None:
     # First 3 MCP actions succeed
     for i in range(3):
         dm = engine.evaluate_before(
-            "google_brett__create_event",
+            "google_alex__create_event",
             {"summary": f"Event {i}"},
             is_mcp_mutating=True,
         )
@@ -240,7 +240,7 @@ def test_velocity_cap_blocks_sixth_db_mutation_and_fourth_mcp_action() -> None:
 
     # 4th MCP action is blocked
     dm4 = engine.evaluate_before(
-        "google_brett__send_gmail_message",
+        "google_alex__send_gmail_message",
         {"to": "someone@example.com"},
         is_mcp_mutating=True,
     )
@@ -317,10 +317,10 @@ def test_chat_tool_executor_end_to_end_governance_enforcement() -> None:
         "id": "22222222-2222-2222-2222-222222222222",
         "status": "pending",
         "summary": "Send Gmail Message: Lab Summary",
-        "server_name": "google_brett",
+        "server_name": "google_alex",
         "server_label": "Alex's Google",
         "tool_name": "send_gmail_message",
-        "namespaced_tool": "google_brett__send_gmail_message",
+        "namespaced_tool": "google_alex__send_gmail_message",
         "arguments": {"to": "coach@example.com", "subject": "Lab Summary"},
     }
 

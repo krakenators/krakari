@@ -449,7 +449,7 @@ def build_dataset() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     files: list[dict[str, Any]] = [
         # KEY GROUND-TRUTH PDF: Alex's MOST RECENT completed doctor visit (no word "doctor" in title!)
         {
-            "filename": "oakwood_avs_brett_2026_08_22.pdf",
+            "filename": "oakwood_avs_alex_2026_08_22.pdf",
             "content_type": "application/pdf",
             "data": make_simple_pdf([
                 "OAKWOOD PRIMARY CARE - AFTER VISIT SUMMARY",
@@ -530,7 +530,7 @@ def build_dataset() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
             ).encode("utf-8"),
         },
         {
-            "filename": "dentist_reminder_anusha_2026.eml",
+            "filename": "dentist_reminder_sam_2026.eml",
             "content_type": "message/rfc822",
             "data": (
                 "From: reminders@brightsmile.example\n"

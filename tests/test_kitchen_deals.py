@@ -345,7 +345,7 @@ def test_deal_matching_rejects_false_positives_like_beef_broth_to_ground_beef():
         patch("app.services.kitchen_deals.list_recipes", return_value=[]),
         patch("app.services.kitchen_deals._search_web_recipes", return_value={"used": False, "summary": "", "candidates": []}),
     ):
-        plan = generate_deal_meal_plan(num_meals=1, current_user="Brett")
+        plan = generate_deal_meal_plan(num_meals=1, current_user="Alex")
 
     ings = plan["meals"][0]["missing_ingredients"]
     assert ings[0]["name"] == "Ground Beef"

@@ -298,7 +298,7 @@ def test_route_headless_capture_routes_circular_deals_recipes_and_clamps_domain_
         patch("app.services.kitchen_deals._record_headless_deals_receipt", return_value="receipt-doc-1"),
     ):
         res_deals = route_headless_capture(
-            owner_user="Brett",
+            owner_user="Alex",
             visibility="household",
             user_circles=["household", "parents"],
             title="Email: Safeway Weekly Ad — Dec 27",
@@ -338,7 +338,7 @@ def test_route_headless_capture_routes_circular_deals_recipes_and_clamps_domain_
         return_value=ClassificationResult(domain="kitchen", confidence=0.92, method="llm", reason="Recipe email"),
     ):
         res_recipe = route_headless_capture(
-            owner_user="Brett",
+            owner_user="Alex",
             visibility="household",
             title="Email: Mom's Chili Recipe",
             text="Ingredients: 2 lbs ground beef, 2 cans kidney beans, 1 can crushed tomatoes, chili powder... Directions: brown beef...",
@@ -373,7 +373,7 @@ def test_route_headless_capture_routes_circular_deals_recipes_and_clamps_domain_
         ),
     ):
         res_fin = route_headless_capture(
-            owner_user="Brett",
+            owner_user="Alex",
             visibility="household",
             title="Email: Monthly Brokerage Statement",
             text="Your monthly portfolio statement is ready for review with full balances and allocations...",
@@ -428,7 +428,7 @@ def test_custom_capture_domain_plugin_registers_classifier_and_handler_with_zero
         assert cls.method == "keyword"
 
         res = route_headless_capture(
-            owner_user="Brett",
+            owner_user="Alex",
             visibility="household",
             title="Extended Warranty Certificate — Bosch Dishwasher",
             text="Your 5-year extended warranty certificate is active.",
@@ -466,7 +466,7 @@ def test_dispatch_capture_cleans_up_temp_files_even_when_handler_raises(tmp_path
     try:
         with pytest.raises(RuntimeError, match="simulated domain handler failure"):
             dispatch_capture(
-                owner_user="Brett",
+                owner_user="Alex",
                 explicit_domain="boom_domain",
                 attachments=[{"file_path": temp_pdf, "filename": temp_pdf.name, "content_type": "application/pdf"}],
                 cleanup_attachments=True,
@@ -535,7 +535,7 @@ def test_enqueue_headless_smart_capture_and_process_updates_suggestion_without_c
         patch("app.services.smart_capture._update_chat_assistant_message") as mock_chat_upd,
     ):
         enq_res = enqueue_headless_smart_capture(
-            owner_user="Brett",
+            owner_user="Alex",
             visibility="household",
             title="Email: Costco Deals",
             text="Costco coupon book attached",
@@ -619,7 +619,7 @@ def test_kitchen_recipe_capture_plugin_extracts_structured_metadata_from_pdf(tmp
         patch("app.services.kitchen_recipes.ingest_content", side_effect=fake_ingest_content),
     ):
         outcome = dispatch_capture(
-            owner_user="Brett",
+            owner_user="Alex",
             visibility="household",
             attachments=[{"file_path": pdf, "filename": "scan_4092.pdf", "content_type": "application/pdf"}],
             cleanup_attachments=True,
