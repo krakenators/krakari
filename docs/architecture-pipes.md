@@ -100,7 +100,7 @@ Rather than splitting the UI into disconnected **`Ask`** threads and ephemeral *
       "confirm_tools": ["create_event"]
     },
     {
-      "name": "google_brett",
+      "name": "google_alex",
       "url": "http://google-mcp-alex.family-rag.svc.cluster.local:8080/mcp",
       "scope": "personal",
       "owner_user": "Alex",
@@ -111,8 +111,8 @@ Rather than splitting the UI into disconnected **`Ask`** threads and ephemeral *
   ```
 - **Dynamic Tool Merging:** At chat time, `LLMClient` builds the Gemini tool schema from:
   1. Built-in memory tools (`hybrid_search`, `query_events`, `lookup_entity`, `get_document`).
-  2. Live MCP tools discovered from servers visible to `current_user`, namespaced by server (e.g., `gcal_family__list_events`, `google_brett__search_messages`).
-- **Compound Reasoning:** A single question like *"Compare our roof quotes and check if Alex and Sam are free Thursday afternoon to meet Kris Wisda"* calls `hybrid_search` (Postgres memory) and `gcal_family__list_events` / `google_brett__list_events` (live MCP) in parallel.
+  2. Live MCP tools discovered from servers visible to `current_user`, namespaced by server (e.g., `gcal_family__list_events`, `google_alex__search_messages`).
+- **Compound Reasoning:** A single question like *"Compare our roof quotes and check if Alex and Sam are free Thursday afternoon to meet Kris Wisda"* calls `hybrid_search` (Postgres memory) and `gcal_family__list_events` / `google_alex__list_events` (live MCP) in parallel.
 - **SSE Progress Chips:** Live MCP calls emit the same SSE `tool_start` / `tool_done` events already rendered in the UI (e.g., *"Checking Google Calendar…"*, *"Searching Alex's Gmail…"*).
 
 ### 3.2 Read vs. Write Safety Rail

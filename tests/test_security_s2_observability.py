@@ -115,8 +115,8 @@ def test_llm_mcp_worker_and_embedder_metrics_render_accurately():
     assert cost == pytest.approx(0.45, rel=1e-6)
     assert estimate_llm_cost_usd("ollama/nomic-embed-text", 5000, 0) == 0.0
 
-    record_mcp_call(server="google_brett", tool="list_events", status="ok")
-    record_mcp_call(server="google_brett", tool="send_gmail_message", status="blocked")
+    record_mcp_call(server="google_alex", tool="list_events", status="ok")
+    record_mcp_call(server="google_alex", tool="send_gmail_message", status="blocked")
     record_worker_job(job_type="process_document", status="completed")
     record_worker_job(job_type="import_recipe_url", status="failed")
     record_embedder_fallback()
@@ -127,8 +127,8 @@ def test_llm_mcp_worker_and_embedder_metrics_render_accurately():
     assert 'family_brain_llm_tokens_total{model="gpt-4o-mini",direction="input"} 1000000' in text
     assert 'family_brain_llm_tokens_total{model="gpt-4o-mini",direction="output"} 500000' in text
     assert 'family_brain_llm_estimated_cost_usd_total{model="gpt-4o-mini"} 0.45' in text
-    assert 'family_brain_mcp_calls_total{server="google_brett",tool="list_events",status="ok"} 1' in text
-    assert 'family_brain_mcp_calls_total{server="google_brett",tool="send_gmail_message",status="blocked"} 1' in text
+    assert 'family_brain_mcp_calls_total{server="google_alex",tool="list_events",status="ok"} 1' in text
+    assert 'family_brain_mcp_calls_total{server="google_alex",tool="send_gmail_message",status="blocked"} 1' in text
     assert 'family_brain_worker_jobs_total{job_type="process_document",status="completed"} 1' in text
     assert 'family_brain_worker_jobs_total{job_type="import_recipe_url",status="failed"} 1' in text
     assert "family_brain_embedder_fallback_total 2" in text

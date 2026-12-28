@@ -27,8 +27,8 @@ def test_mcp_server_visibility_scoping():
         url="http://gcal-family:8000/mcp",
         scope="household",
     )
-    brett_srv = MCPServerConfig(
-        name="google_brett",
+    alex_srv = MCPServerConfig(
+        name="google_alex",
         url="http://google-alex:8000/mcp",
         scope="personal",
         owner_user="Alex",
@@ -50,10 +50,10 @@ def test_mcp_server_visibility_scoping():
     assert household_srv.is_visible_to("Sam", ["household"]) is True
 
     # Personal blast-radius guarantee (case-insensitive match, strict owner isolation)
-    assert brett_srv.is_visible_to("alex", ["household", "parents"]) is True
-    assert brett_srv.is_visible_to("Alex", ["household"]) is True
-    assert brett_srv.is_visible_to("Sam", ["household", "parents", "admins"]) is False
-    assert brett_srv.is_visible_to(None, ["household"]) is False
+    assert alex_srv.is_visible_to("alex", ["household", "parents"]) is True
+    assert alex_srv.is_visible_to("Alex", ["household"]) is True
+    assert alex_srv.is_visible_to("Sam", ["household", "parents", "admins"]) is False
+    assert alex_srv.is_visible_to(None, ["household"]) is False
 
     # Circle scoping
     assert parents_srv.is_visible_to("Sam", ["household", "parents"]) is True
@@ -65,7 +65,7 @@ def test_mcp_server_visibility_scoping():
 
 def test_mcp_tool_allow_block_and_confirmation_rules():
     srv = MCPServerConfig(
-        name="google_brett",
+        name="google_alex",
         url="http://google-alex:8000/mcp",
         scope="personal",
         owner_user="Alex",
@@ -198,16 +198,16 @@ def test_parse_mcp_servers_json_handles_env_and_invalid():
     assert parse_mcp_servers_json("[]") == []
     assert parse_mcp_servers_json("not-valid-json") == []
     servers = parse_mcp_servers_json(
-        '[{"name": "google_brett", "url": "http://google-mcp-alex:8000/mcp", "scope": "personal", "owner_user": "Alex", "capabilities": ["calendar", "gmail"]}]'
+        '[{"name": "google_alex", "url": "http://google-mcp-alex:8000/mcp", "scope": "personal", "owner_user": "Alex", "capabilities": ["calendar", "gmail"]}]'
     )
     assert len(servers) == 1
-    assert servers[0].name == "google_brett"
+    assert servers[0].name == "google_alex"
     assert servers[0].capabilities == ["calendar", "gmail"]
 
 
 def test_manager_discovery_call_and_cross_user_isolation():
-    srv_brett = MCPServerConfig(
-        name="google_brett",
+    srv_alex = MCPServerConfig(
+        name="google_alex",
         display_name="Alex's Google",
         url="http://google-mcp-alex:8000/mcp",
         scope="personal",
@@ -216,7 +216,7 @@ def test_manager_discovery_call_and_cross_user_isolation():
         capabilities=["calendar", "gmail"],
         blocked_tools=["delete_gmail_message"],
     )
-    manager = MCPClientManager(servers=[srv_brett])
+    manager = MCPClientManager(servers=[srv_alex])
 
     captured_calls: list[tuple[str, dict]] = []
 
@@ -269,20 +269,20 @@ def test_manager_discovery_call_and_cross_user_isolation():
 
     with patch("app.mcp_client._open_mcp_session", fake_open_session):
         # Sam must receive ZERO tools from Alex's personal server
-        anusha_tools, anusha_map, _ = manager.get_tools_for_user("Sam", ["household", "parents"])
-        assert anusha_tools == []
-        assert anusha_map == {}
+        sam_tools, sam_map, _ = manager.get_tools_for_user("Sam", ["household", "parents"])
+        assert sam_tools == []
+        assert sam_map == {}
 
         # Alex gets get_events (read) & create_event (confirm), NOT blocked delete_gmail_message
-        brett_tools, brett_map, prompt = manager.get_tools_for_user("Alex", ["household", "parents"])
-        assert set(brett_map.keys()) == {"google_brett__get_events", "google_brett__create_event"}
-        assert brett_map["google_brett__get_events"].requires_confirmation is False
-        assert brett_map["google_brett__create_event"].requires_confirmation is True
+        alex_tools, alex_map, prompt = manager.get_tools_for_user("Alex", ["household", "parents"])
+        assert set(alex_map.keys()) == {"google_alex__get_events", "google_alex__create_event"}
+        assert alex_map["google_alex__get_events"].requires_confirmation is False
+        assert alex_map["google_alex__create_event"].requires_confirmation is True
         assert "Alex's Google" in prompt
 
         # Calling read tool auto-injects user_google_email AND forcibly overwrites LLM-supplied email
         res = manager.call_tool(
-            server_name="google_brett",
+            server_name="google_alex",
             tool_name="get_events",
             arguments={
                 "time_min": "2026-12-13T00:00:00Z",
@@ -298,7 +298,7 @@ def test_manager_discovery_call_and_cross_user_isolation():
         # Cross-user call must raise PermissionError
         with pytest.raises(PermissionError):
             manager.call_tool(
-                server_name="google_brett",
+                server_name="google_alex",
                 tool_name="get_events",
                 arguments={},
                 current_user="Sam",
@@ -308,7 +308,7 @@ def test_manager_discovery_call_and_cross_user_isolation():
         # Blocked tool must raise PermissionError even for owner
         with pytest.raises(PermissionError):
             manager.call_tool(
-                server_name="google_brett",
+                server_name="google_alex",
                 tool_name="delete_gmail_message",
                 arguments={},
                 current_user="Alex",
@@ -318,10 +318,10 @@ def test_manager_discovery_call_and_cross_user_isolation():
 
 def test_chat_tool_executor_queues_mutating_mcp_without_executing():
     mut_tool = DiscoveredMCPTool(
-        server_name="google_brett",
+        server_name="google_alex",
         server_label="Alex's Google",
         raw_name="create_event",
-        namespaced_name="google_brett__create_event",
+        namespaced_name="google_alex__create_event",
         description="Create calendar event",
         input_schema={"type": "object", "properties": {"summary": {"type": "string"}}},
         requires_confirmation=True,
@@ -333,10 +333,10 @@ def test_chat_tool_executor_queues_mutating_mcp_without_executing():
         "id": "11111111-1111-1111-1111-111111111111",
         "status": "pending",
         "summary": "Create Event: Roof Inspection",
-        "server_name": "google_brett",
+        "server_name": "google_alex",
         "server_label": "Alex's Google",
         "tool_name": "create_event",
-        "namespaced_tool": "google_brett__create_event",
+        "namespaced_tool": "google_alex__create_event",
         "arguments": {"summary": "Roof Inspection"},
     }
 
@@ -353,7 +353,7 @@ def test_chat_tool_executor_queues_mutating_mcp_without_executing():
             mcp_tool_map={mut_tool.namespaced_name: mut_tool},
             allow_capture=True,
         )
-        out = executor("google_brett__create_event", {"summary": "Roof Inspection"})
+        out = executor("google_alex__create_event", {"summary": "Roof Inspection"})
 
     assert out["requires_confirmation"] is True
     assert out["action_id"] == fake_action["id"]

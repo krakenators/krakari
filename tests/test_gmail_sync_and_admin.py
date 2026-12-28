@@ -85,7 +85,7 @@ def test_strip_reply_quotes_saves_tokens():
 
 def test_admin_connector_routes_enforce_admin_only_403():
     non_admin = UserContext(username="Sam", circles=["household"], is_admin=False, auth_mode="cloudflare")
-    admin = UserContext(username="Brett", circles=["household", "admins"], is_admin=True, auth_mode="cloudflare")
+    admin = UserContext(username="Alex", circles=["household", "admins"], is_admin=True, auth_mode="cloudflare")
 
     with pytest.raises(HTTPException) as exc1:
         api_admin_list_connectors(user=non_admin)
@@ -189,7 +189,7 @@ def test_shared_google_oauth_state_and_multi_account_briefing_and_tools(monkeypa
 
     try:
         auth_url = connectors.build_authorize_url(
-            username="Brett",
+            username="Alex",
             provider="google",
             scope="parents",
             label="Family Shared Email",
@@ -202,7 +202,7 @@ def test_shared_google_oauth_state_and_multi_account_briefing_and_tools(monkeypa
         # Non-admin must be blocked from completing a shared-scope OAuth callback
         with pytest.raises(ValueError, match="Admin privileges required"):
             connectors.complete_oauth_callback(
-                username="Brett", provider="google", code="abc", state=state, is_admin=False
+                username="Alex", provider="google", code="abc", state=state, is_admin=False
             )
 
         # Admin completes shared callback cleanly and redirects back to /admin
@@ -226,7 +226,7 @@ def test_shared_google_oauth_state_and_multi_account_briefing_and_tools(monkeypa
             patch("app.services.connectors.get_conn", fake_conn),
         ):
             cb = connectors.complete_oauth_callback(
-                username="Brett", provider="google", code="abc", state=state, is_admin=True
+                username="Alex", provider="google", code="abc", state=state, is_admin=True
             )
             assert cb["scope"] == "parents"
             assert cb["label"] == "Family Shared Email"
@@ -326,7 +326,7 @@ def test_google_calendar_and_gmail_deep_links_extract_direct_and_fallback_urls()
         patch("app.services.google_connector.get_shared_connector_tokens", return_value=[shared_pair]),
         patch("app.services.google_connector.httpx.get", return_value=cal_resp),
     ):
-        evs = get_google_calendar_today("Brett", user_circles=["household", "parents"])
+        evs = get_google_calendar_today("Alex", user_circles=["household", "parents"])
         assert len(evs) == 2
         # Flight event from Gmail gets direct email link with authuser
         assert evs[0]["has_direct_email"] is True
@@ -356,7 +356,7 @@ def test_google_calendar_and_gmail_deep_links_extract_direct_and_fallback_urls()
             server_name=CONNECTOR_SERVER_NAME,
             tool_name="read_gmail_message",
             arguments={"message_id": "msg123"},
-            current_user="Brett",
+            current_user="Alex",
             user_circles=["household", "parents"],
         )
         assert read_res["ok"] is True
@@ -436,7 +436,7 @@ def test_in_app_email_lookup_extracts_flight_query_and_returns_plain_text_only()
         patch("app.services.google_connector.httpx.get", side_effect=[list_resp, meta_resp, full_resp]),
     ):
         res = lookup_gmail_for_user(
-            "Anusha",
+            "Sam",
             query='"DL 1872" OR DL1872',
             account="family@example.com",
             user_circles=["household", "parents"],
@@ -455,7 +455,7 @@ def test_in_app_email_lookup_extracts_flight_query_and_returns_plain_text_only()
     assert active["attachments"] == [{"filename": "itinerary.pdf", "mime_type": "application/pdf", "size": 24576}]
 
     # Rejects invalid message IDs (path traversal guard)
-    bad = read_gmail_message_for_user("Anusha", message_id="../etc/passwd", user_circles=["household"])
+    bad = read_gmail_message_for_user("Sam", message_id="../etc/passwd", user_circles=["household"])
     assert bad["ok"] is False
 
 
@@ -464,7 +464,7 @@ def test_google_email_viewer_routes_enforce_auth_and_return_payload():
     from app.auth import UserContext
     from app.routers.connectors import api_lookup_google_email, api_read_google_email
 
-    user = UserContext(username="Anusha", circles=["household", "parents"])
+    user = UserContext(username="Sam", circles=["household", "parents"])
     fake_lookup = {
         "ok": True,
         "query_used": '"DL 1872" OR DL1872',
@@ -485,7 +485,7 @@ def test_google_email_viewer_routes_enforce_auth_and_return_payload():
         assert out == fake_lookup
         assert resp.headers.get("cache-control") == "no-store"
         mock_lookup.assert_called_once_with(
-            "Anusha",
+            "Sam",
             query='"DL 1872" OR DL1872',
             fallback_query="Flight to Washington, DC",
             account="family@example.com",
@@ -523,9 +523,9 @@ def test_gmail_sync_label_only_fails_closed_when_label_missing():
 
     row = {
         "id": "00000000-0000-0000-0000-000000000010",
-        "username": "Brett",
+        "username": "Alex",
         "scope": "personal",
-        "account_email": "brett@example.com",
+        "account_email": "alex@example.com",
         "config": {"sync_enabled": True, "sync_mode": "label_only", "gmail_label": "Krakari"},
         "sync_cursor": {"history_id": "8900"},
     }
@@ -535,7 +535,7 @@ def test_gmail_sync_label_only_fails_closed_when_label_missing():
         patch("app.services.gmail_sync.httpx.get", side_effect=[prof_resp, labels_resp]) as mock_get,
         patch("app.services.gmail_sync._save_cursor", side_effect=lambda _r, _u, c: saved_cursors.append(dict(c))),
     ):
-        res = _sync_gmail_for_token_pair("tok", row, fallback_username="Brett", force=True)
+        res = _sync_gmail_for_token_pair("tok", row, fallback_username="Alex", force=True)
 
     assert res["ok"] is True
     assert res["skipped"] == "label_not_found"
@@ -569,7 +569,7 @@ def test_gmail_sync_two_lane_review_and_manual_label_added():
         "snippet": "Plumber quote attached",
         "payload": {"headers": [{"name": "From", "value": "joe@plumbing.test"}, {"name": "Subject", "value": "Water Heater Quote"}]},
     }
-    b64_body = base64.urlsafe_b64encode(b"Hi Brett, here is the water heater replacement quote for $1,800.").decode("ascii")
+    b64_body = base64.urlsafe_b64encode(b"Hi Alex, here is the water heater replacement quote for $1,800.").decode("ascii")
     full_labeled = MagicMock(status_code=200)
     full_labeled.json.return_value = {
         "id": "msg_labeled",
@@ -605,7 +605,7 @@ def test_gmail_sync_two_lane_review_and_manual_label_added():
 
     row = {
         "id": "00000000-0000-0000-0000-000000000011",
-        "username": "Brett",
+        "username": "Alex",
         "scope": "household",
         "label": "Family Email",
         "account_email": "family@example.com",
@@ -632,7 +632,7 @@ def test_gmail_sync_two_lane_review_and_manual_label_added():
         patch("app.services.gmail_sync._insert_suggestion", side_effect=lambda **kw: inserted_suggestions.append(kw) or True),
         patch("app.services.gmail_sync._save_cursor"),
     ):
-        res = _sync_gmail_for_token_pair("tok", row, fallback_username="Brett", force=True)
+        res = _sync_gmail_for_token_pair("tok", row, fallback_username="Alex", force=True)
 
     assert res["ok"] is True
     assert res["mode"] == "label_and_review"
@@ -655,18 +655,18 @@ def test_gmail_suggestion_routes_delegate_with_user_circles():
         api_save_google_suggestion,
     )
 
-    user = UserContext(username="Anusha", circles=["household", "parents"])
+    user = UserContext(username="Sam", circles=["household", "parents"])
     with patch("app.routers.connectors.list_pending_gmail_suggestions", return_value=[{"id": "s1"}]) as mock_list:
         assert api_list_google_suggestions(limit=10, user=user) == [{"id": "s1"}]
-        mock_list.assert_called_once_with("Anusha", user_circles=["household", "parents"], limit=10)
+        mock_list.assert_called_once_with("Sam", user_circles=["household", "parents"], limit=10)
 
     with patch("app.routers.connectors.approve_gmail_suggestion", return_value={"ok": True, "document_id": "d1"}) as mock_save:
         assert api_save_google_suggestion("s1", user=user) == {"ok": True, "document_id": "d1"}
-        mock_save.assert_called_once_with("s1", username="Anusha", user_circles=["household", "parents"])
+        mock_save.assert_called_once_with("s1", username="Sam", user_circles=["household", "parents"])
 
     with patch("app.routers.connectors.dismiss_all_pending_gmail_suggestions", return_value={"ok": True, "dismissed_count": 3}) as mock_all:
         assert api_dismiss_all_google_suggestions(user=user) == {"ok": True, "dismissed_count": 3}
-        mock_all.assert_called_once_with(username="Anusha", user_circles=["household", "parents"])
+        mock_all.assert_called_once_with(username="Sam", user_circles=["household", "parents"])
 
     with patch("app.routers.connectors.dismiss_gmail_suggestion", side_effect=ValueError("Gmail suggestion not found.")):
         with pytest.raises(HTTPException) as exc:
@@ -708,9 +708,9 @@ def test_gmail_sync_deduplicates_suggestions_within_same_thread():
 
     row = {
         "id": "00000000-0000-0000-0000-000000000012",
-        "username": "Brett",
+        "username": "Alex",
         "scope": "personal",
-        "account_email": "brett@example.com",
+        "account_email": "alex@example.com",
         "config": {"sync_enabled": True, "sync_mode": "label_and_review", "gmail_label": "Krakari"},
         "sync_cursor": {"history_id": "9100"},
     }
@@ -727,7 +727,7 @@ def test_gmail_sync_deduplicates_suggestions_within_same_thread():
         patch("app.services.gmail_sync._insert_suggestion", side_effect=lambda **kw: inserted.append(kw) or True),
         patch("app.services.gmail_sync._save_cursor"),
     ):
-        res = _sync_gmail_for_token_pair("tok", row, fallback_username="Brett", force=True)
+        res = _sync_gmail_for_token_pair("tok", row, fallback_username="Alex", force=True)
 
     assert res["ok"] is True
     assert res["suggested"] == 1
@@ -801,8 +801,8 @@ def test_gmail_ingest_downloads_and_queues_pdf_attachments_linked_to_parent():
             headers={"Authorization": "Bearer tok"},
             mid="msg_att_1",
             ext_id="gmail:msg_att_1",
-            row={"account_email": "brett@example.com"},
-            username="Brett",
+            row={"account_email": "alex@example.com"},
+            username="Alex",
             visibility="private",
             tags=["gmail-triaged"],
             sync_attachments=True,
