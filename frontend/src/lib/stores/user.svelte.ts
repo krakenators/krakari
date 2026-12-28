@@ -1,5 +1,6 @@
 import { api, setActiveUserResolver, setAuthModeResolver } from '$lib/api/client';
 import type { AppConfig, ChatThread, EntityItem, QueueActivityItem, UiAuthMode } from '$lib/api/types';
+import { computeActivityPollDelayMs } from '$lib/utils/vaultLens';
 
 const USER_STORAGE_KEY = 'fb_active_user';
 const THEME_STORAGE_KEY = 'fb_theme';
@@ -36,6 +37,8 @@ class AppState {
 	recentUploads = $state<QueueActivityItem[]>([]);
 	private activityTimer: ReturnType<typeof setTimeout> | null = null;
 	private pollingStarted = false;
+	private consecutiveIdlePolls = 0;
+	private lastActivityPollAt = 0;
 
 	constructor() {
 		if (typeof window !== 'undefined') {
@@ -127,6 +130,11 @@ class AppState {
 		this.activeSourceDocId = null;
 		this.activeUploads = [];
 		this.recentUploads = [];
+		this.consecutiveIdlePolls = 0;
+		if (this.activityTimer) {
+			clearTimeout(this.activityTimer);
+			this.activityTimer = null;
+		}
 	}
 
 	async switchUser(profile: string): Promise<void> {
@@ -205,11 +213,16 @@ class AppState {
 
 	notifyRecordsChanged(): void {
 		this.recordsVersion += 1;
-		void this.refreshUploadActivity();
+		this.consecutiveIdlePolls = 0;
+		void this.refreshUploadActivity().finally(() => {
+			if (this.pollingStarted) this.scheduleNextActivityPoll();
+		});
 	}
 
 	async refreshUploadActivity(): Promise<void> {
+		if (this.authMode === 'builtin' && !this.authenticated) return;
 		const requestedUser = this.currentUser;
+		this.lastActivityPollAt = Date.now();
 		try {
 			const prevActiveIds = new Set(this.activeUploads.map((item) => item.id));
 			const res = await api.getQueueActivity(6);
@@ -217,6 +230,11 @@ class AppState {
 			if (this.currentUser !== requestedUser) return;
 			this.activeUploads = res.active || [];
 			this.recentUploads = res.recent || [];
+			if (this.activeUploads.length > 0) {
+				this.consecutiveIdlePolls = 0;
+			} else {
+				this.consecutiveIdlePolls += 1;
+			}
 
 			const currActiveIds = new Set(this.activeUploads.map((item) => item.id));
 			let anyFinished = false;
@@ -235,25 +253,59 @@ class AppState {
 		}
 	}
 
+	private scheduleNextActivityPoll(): void {
+		if (this.activityTimer) {
+			clearTimeout(this.activityTimer);
+			this.activityTimer = null;
+		}
+		if (typeof document !== 'undefined' && document.hidden) return;
+		if (this.authMode === 'builtin' && !this.authenticated) return;
+
+		const delay = computeActivityPollDelayMs({
+			activeCount: this.activeUploads.length,
+			consecutiveIdlePolls: this.consecutiveIdlePolls
+		});
+		this.activityTimer = setTimeout(async () => {
+			this.activityTimer = null;
+			if (typeof document !== 'undefined' && document.hidden) return;
+			await this.refreshUploadActivity();
+			this.scheduleNextActivityPoll();
+		}, delay);
+	}
+
 	private startActivityPolling(): void {
 		if (this.pollingStarted || typeof window === 'undefined') return;
 		this.pollingStarted = true;
 
-		const scheduleNext = () => {
-			if (this.activityTimer) clearTimeout(this.activityTimer);
-			const delay = this.activeUploads.length > 0 ? 2500 : 25000;
-			this.activityTimer = setTimeout(async () => {
-				if (!document.hidden) {
-					await this.refreshUploadActivity();
-				}
-				scheduleNext();
-			}, delay);
+		const refreshIfStale = () => {
+			if (typeof document !== 'undefined' && document.hidden) return;
+			if (this.authMode === 'builtin' && !this.authenticated) return;
+			const elapsed = Date.now() - this.lastActivityPollAt;
+			if (elapsed >= 5000) {
+				void this.refreshUploadActivity().finally(() => {
+					this.scheduleNextActivityPoll();
+				});
+			} else {
+				this.scheduleNextActivityPoll();
+			}
 		};
 
-		window.addEventListener('focus', () => {
-			void this.refreshUploadActivity();
+		document.addEventListener('visibilitychange', () => {
+			if (document.hidden) {
+				if (this.activityTimer) {
+					clearTimeout(this.activityTimer);
+					this.activityTimer = null;
+				}
+			} else {
+				refreshIfStale();
+			}
 		});
-		scheduleNext();
+
+		window.addEventListener('focus', () => {
+			refreshIfStale();
+		});
+
+		this.scheduleNextActivityPoll();
 	}
 }
 

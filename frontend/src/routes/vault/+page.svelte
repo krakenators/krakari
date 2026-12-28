@@ -40,10 +40,19 @@
 	import EmailReaderDrawer from '$lib/components/EmailReaderDrawer.svelte';
 	import { appState } from '$lib/stores/user.svelte';
 	import { formatShortDate } from '$lib/utils/markdown';
+	import { matchesVaultLens, type VaultLens } from '$lib/utils/vaultLens';
 
 	type VaultTab = 'contexts' | 'timeline' | 'library' | 'inbox';
 
+	const VAULT_LENSES: { key: VaultLens; label: string }[] = [
+		{ key: 'all', label: 'All' },
+		{ key: 'for_me', label: 'For Me' },
+		{ key: 'household', label: 'Household' },
+		{ key: 'private', label: 'Private' }
+	];
+
 	let activeTab = $state<VaultTab>('contexts');
+	let activeLens = $state<VaultLens>('all');
 	let searchQuery = $state('');
 	let showAllEntities = $state(false);
 	let events = $state<EventRecord[]>([]);
@@ -60,6 +69,19 @@
 			activeTab = 'library';
 		} else if (t === 'timeline' || t === 'library' || t === 'contexts' || t === 'inbox') {
 			activeTab = t;
+		}
+		const lensParam = page.url.searchParams.get('lens');
+		if (
+			lensParam === 'all' ||
+			lensParam === 'for_me' ||
+			lensParam === 'household' ||
+			lensParam === 'private'
+		) {
+			activeLens = lensParam;
+		}
+		const qParam = page.url.searchParams.get('q');
+		if (qParam && !searchQuery) {
+			searchQuery = qParam;
 		}
 		const docId = page.url.searchParams.get('doc');
 		if (docId) {
@@ -91,8 +113,11 @@
 					limit: 60
 				});
 			} else if (activeTab === 'library') {
+				const visParam =
+					activeLens === 'household' || activeLens === 'private' ? activeLens : undefined;
 				docs = await api.listDocuments({
 					search: searchQuery.trim() || undefined,
+					visibility: visParam,
 					limit: 60
 				});
 			} else if (activeTab === 'inbox') {
@@ -177,6 +202,7 @@
 		void appState.currentUser;
 		void appState.recordsVersion;
 		void activeTab;
+		void activeLens;
 		const q = searchQuery.trim();
 		const delay = activeTab === 'library' && q ? 220 : 0;
 		const timer = setTimeout(() => {
@@ -231,12 +257,17 @@
 
 	let filteredEvents = $derived.by(() => {
 		const q = searchQuery.trim().toLowerCase();
-		if (!q) return events;
-		return events.filter((ev) =>
-			`${ev.title} ${ev.details || ''} ${ev.category} ${(ev.entities || []).join(' ')}`
+		return events.filter((ev) => {
+			if (!matchesVaultLens(ev, activeLens, appState.currentUser)) return false;
+			if (!q) return true;
+			return `${ev.title} ${ev.details || ''} ${ev.category} ${(ev.entities || []).join(' ')}`
 				.toLowerCase()
-				.includes(q)
-		);
+				.includes(q);
+		});
+	});
+
+	let filteredDocs = $derived.by(() => {
+		return docs.filter((doc) => matchesVaultLens(doc, activeLens, appState.currentUser));
 	});
 
 	let filteredSuggestions = $derived.by(() => {
@@ -352,6 +383,33 @@
 				>
 					Manage
 				</a>
+			{:else if activeTab === 'timeline' || activeTab === 'library'}
+				<div
+					role="group"
+					aria-label="Filter by lens"
+					class="inline-flex flex-wrap items-center rounded-xl border border-stone-200 bg-stone-100/90 p-0.5 text-xs font-medium dark:border-stone-800 dark:bg-stone-900"
+				>
+					{#each VAULT_LENSES as lens (lens.key)}
+						{@const isSelected = activeLens === lens.key}
+						<button
+							type="button"
+							aria-pressed={isSelected}
+							onclick={() => (activeLens = lens.key)}
+							class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 transition {isSelected
+								? 'bg-white text-stone-950 shadow-2xs dark:bg-stone-800 dark:text-stone-100'
+								: 'text-stone-600 hover:text-stone-900 dark:text-stone-400 dark:hover:text-stone-200'}"
+						>
+							{#if lens.key === 'private'}
+								<Lock class="h-3 w-3" />
+							{:else if lens.key === 'for_me'}
+								<User class="h-3 w-3" />
+							{:else if lens.key === 'household'}
+								<Home class="h-3 w-3" />
+							{/if}
+							<span>{lens.label}</span>
+						</button>
+					{/each}
+				</div>
 			{:else if activeTab === 'inbox'}
 				<button
 					type="button"
@@ -454,7 +512,19 @@
 				</div>
 			{:else if filteredEvents.length === 0}
 				<div class="rounded-2xl border border-dashed border-stone-300 p-8 text-center text-sm text-stone-500 dark:border-stone-700 dark:text-stone-400">
-					No timeline events match your filter.
+					<p>No timeline events match your filter.</p>
+					{#if activeLens !== 'all' || searchQuery.trim()}
+						<button
+							type="button"
+							onclick={() => {
+								activeLens = 'all';
+								searchQuery = '';
+							}}
+							class="mt-2.5 rounded-lg border border-stone-200 bg-white px-3 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+						>
+							Show all timeline events
+						</button>
+					{/if}
 				</div>
 			{:else}
 				<div class="space-y-2">
@@ -510,13 +580,25 @@
 					<Loader2 class="mr-2 h-4 w-4 animate-spin text-amber-600" />
 					Loading documents…
 				</div>
-			{:else if docs.length === 0}
+			{:else if filteredDocs.length === 0}
 				<div class="rounded-2xl border border-dashed border-stone-300 p-8 text-center text-sm text-stone-500 dark:border-stone-700 dark:text-stone-400">
-					No documents found.
+					<p>No documents found.</p>
+					{#if activeLens !== 'all' || searchQuery.trim()}
+						<button
+							type="button"
+							onclick={() => {
+								activeLens = 'all';
+								searchQuery = '';
+							}}
+							class="mt-2.5 rounded-lg border border-stone-200 bg-white px-3 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+						>
+							Show all documents
+						</button>
+					{/if}
 				</div>
 			{:else}
 				<div class="grid gap-2.5 sm:grid-cols-2">
-					{#each docs as doc (doc.id)}
+					{#each filteredDocs as doc (doc.id)}
 						<button
 							type="button"
 							onclick={() => appState.openSourceDrawer(doc.id)}
