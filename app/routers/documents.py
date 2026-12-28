@@ -40,6 +40,7 @@ from app.services.ingest import (
     ingest_paperless_document,
     refine_document,
     retry_failed_document,
+    supersede_document,
 )
 from app.services.records import delete_document, update_document
 from app.services.search import get_document_by_id
@@ -158,6 +159,7 @@ def get_documents(
     search: str | None = None,
     visibility: str | None = None,
     domain: str = Query(default="household"),
+    include_superseded: bool = Query(default=False),
     user: UserContext = Depends(get_user_context),
 ) -> list[dict[str, Any]]:
     resolved_entity = resolve_entity_name(entity or person)
@@ -173,13 +175,21 @@ def get_documents(
                    doc_date, ingested_at, ingested_by, s3_key, mime_type, status,
                    progress_stage, progress_detail, visibility,
                    COALESCE(domain, 'household') AS domain,
-                   owner_user, external_source, external_id, external_url, parent_document_id
+                   owner_user, external_source, external_id, external_url,
+                   parent_document_id, supersedes_document_id
             FROM documents
             WHERE (
                   visibility = ANY(%s::text[])
                   OR lower(COALESCE(owner_user, ingested_by, '')) = lower(%s)
               )
               AND (%s::text IS NULL OR COALESCE(domain, 'household') = %s)
+              AND (
+                  %s::boolean
+                  OR NOT EXISTS (
+                      SELECT 1 FROM documents sup
+                      WHERE sup.supersedes_document_id = documents.id AND sup.status = 'processed'
+                  )
+              )
               AND (%s::text IS NULL OR visibility = %s)
               AND (%s::text IS NULL OR lower(category) = lower(%s))
               AND (
@@ -201,6 +211,7 @@ def get_documents(
                 user.username,
                 domain_filter,
                 domain_filter,
+                include_superseded,
                 vis_filter,
                 vis_filter,
                 category,
@@ -240,6 +251,30 @@ def get_document(
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
     return doc
+
+
+@api_router.post("/documents/{document_id}/supersede")
+def api_supersede_document(
+    document_id: UUID,
+    payload: dict[str, Any],
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    old_id = str(payload.get("supersedes_document_id") or "").strip()
+    if not old_id:
+        raise HTTPException(status_code=422, detail="supersedes_document_id is required")
+    try:
+        old_uuid = UUID(old_id)
+        res = supersede_document(
+            document_id,
+            old_uuid,
+            current_user=user.username,
+            user_circles=user.circles,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not res:
+        raise HTTPException(status_code=404, detail="Document not found or not accessible")
+    return res
 
 
 @core_router.get("/documents/{document_id}/file")

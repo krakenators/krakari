@@ -45,9 +45,18 @@ def api_list_entities(
     entity_type: EntityType | None = None,
     is_core: bool | None = None,
     search: str | None = None,
-    _user: UserContext = Depends(get_user_context),
+    domain: str = "household",
+    user: UserContext = Depends(get_user_context),
 ) -> list[dict[str, Any]]:
-    return list_entities(entity_type=entity_type, is_core=is_core, search=search)
+    return list_entities(
+        entity_type=entity_type,
+        is_core=is_core,
+        search=search,
+        current_user=user.username,
+        user_circles=user.circles,
+        domain=domain,
+        is_admin=user.is_admin,
+    )
 
 
 @api_router.post("", response_model=EntityOut, status_code=201)
@@ -57,7 +66,7 @@ def api_create_entity(
 ) -> dict[str, Any]:
     require_parent_or_admin(user, "create household entities")
     try:
-        return create_entity(payload)
+        return create_entity(payload, owner_user=user.username)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -65,9 +74,15 @@ def api_create_entity(
 @api_router.get("/{entity_id}", response_model=EntityOut)
 def api_get_entity(
     entity_id: UUID,
-    _user: UserContext = Depends(get_user_context),
+    user: UserContext = Depends(get_user_context),
 ) -> dict[str, Any]:
-    ent = get_entity_by_id(entity_id)
+    ent = get_entity_by_id(
+        entity_id,
+        current_user=user.username,
+        user_circles=user.circles,
+        is_admin=user.is_admin,
+        enforce_scope=True,
+    )
     if not ent:
         raise HTTPException(status_code=404, detail="Entity not found")
     return ent

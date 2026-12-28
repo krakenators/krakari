@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import date
 from typing import Any
 from uuid import UUID
@@ -12,6 +13,58 @@ from app.security import AccessScope
 from app.services.entities import entity_to_person_out, resolve_entity_name
 
 logger = logging.getLogger(__name__)
+
+_FIRST_PERSON_QUERY_RE = re.compile(
+    r"\b("
+    r"my|mine|myself"
+    r"|(?:for|about|to|with)\s+me"
+    r"|(?:did|do|am|was|have|had|can|could|should|will|would)\s+i"
+    r"|i(?:'m|'ve|'d|'ll|\s+(?:have|had|am|was|went|saw|paid|pay|booked|got|own|scheduled|need|bought|visited|took))"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def has_first_person_intent(query: str) -> bool:
+    """Return True when the user asks a first-person question (e.g. 'my doctor', 'my car', 'my flight')."""
+    return bool(_FIRST_PERSON_QUERY_RE.search(query or ""))
+
+
+def apply_first_person_boost(
+    items: list[dict[str, Any]],
+    *,
+    query: str,
+    current_user: str | None,
+    score_key: str = "rrf_score",
+) -> list[dict[str, Any]]:
+    """Boost records referencing or owned by `current_user` when the query uses first-person phrasing."""
+    if not items or not current_user or not has_first_person_intent(query):
+        return items
+    user_lower = current_user.strip().lower()
+    if not user_lower:
+        return items
+
+    def _affinity(row: dict[str, Any]) -> float:
+        boost = 0.0
+        people = [str(p).strip().lower() for p in (row.get("people") or [])]
+        entities = [str(e).strip().lower() for e in (row.get("entities") or [])]
+        owner = str(row.get("owner_user") or "").strip().lower()
+        vis = str(row.get("visibility") or "").strip().lower()
+        if user_lower in people or user_lower in entities:
+            boost += 0.35
+        if owner == user_lower:
+            boost += 0.25 if vis == "private" else 0.12
+        return boost
+
+    def _sort_key(pair: tuple[int, dict[str, Any]]) -> tuple[float, int]:
+        idx, row = pair
+        base = row.get(score_key)
+        base_f = float(base) if base is not None else max(0.0, 1.0 - idx * 0.05)
+        aff = _affinity(row)
+        return (base_f * (1.0 + aff) + (aff * 0.05), -idx)
+
+    ranked = sorted(enumerate(items), key=_sort_key, reverse=True)
+    return [row for _, row in ranked]
 
 
 def _enable_hnsw_iterative_scan(conn: Any) -> None:
@@ -68,6 +121,7 @@ def query_events(
     user_circles: list[str] | None = None,
     domain: str | None = "household",
     is_admin: bool = False,
+    include_superseded: bool = False,
 ) -> list[dict[str, Any]]:
     q_vec = _try_embed_query(query)
     canonical_filter = resolve_entity_name(entity or person)
@@ -111,6 +165,14 @@ def query_events(
                   )
                   AND (d.id IS NULL OR %s::text IS NULL OR COALESCE(d.domain, 'household') = %s)
                   AND (
+                      %s::boolean
+                      OR d.id IS NULL
+                      OR NOT EXISTS (
+                          SELECT 1 FROM documents sup
+                          WHERE sup.supersedes_document_id = d.id AND sup.status = 'processed'
+                      )
+                  )
+                  AND (
                       %s::text IS NULL
                       OR EXISTS (SELECT 1 FROM unnest(e.people) AS p WHERE lower(p) = lower(%s))
                       OR EXISTS (SELECT 1 FROM unnest(e.entities) AS ent WHERE lower(ent) = lower(%s))
@@ -134,6 +196,7 @@ def query_events(
                     current_user,
                     domain_filter,
                     domain_filter,
+                    include_superseded,
                     canonical_filter,
                     canonical_filter,
                     canonical_filter,
@@ -184,6 +247,14 @@ def query_events(
                   )
                   AND (d.id IS NULL OR %s::text IS NULL OR COALESCE(d.domain, 'household') = %s)
                   AND (
+                      %s::boolean
+                      OR d.id IS NULL
+                      OR NOT EXISTS (
+                          SELECT 1 FROM documents sup
+                          WHERE sup.supersedes_document_id = d.id AND sup.status = 'processed'
+                      )
+                  )
+                  AND (
                       %s::text IS NULL
                       OR EXISTS (SELECT 1 FROM unnest(e.people) AS p WHERE lower(p) = lower(%s))
                       OR EXISTS (SELECT 1 FROM unnest(e.entities) AS ent WHERE lower(ent) = lower(%s))
@@ -207,6 +278,7 @@ def query_events(
                     current_user,
                     domain_filter,
                     domain_filter,
+                    include_superseded,
                     canonical_filter,
                     canonical_filter,
                     canonical_filter,
@@ -225,7 +297,12 @@ def query_events(
                 ),
             ).fetchall()
 
-    return [dict(r) for r in rows]
+    return apply_first_person_boost(
+        [dict(r) for r in rows],
+        query=query,
+        current_user=current_user,
+        score_key="similarity",
+    )
 
 
 def hybrid_search(
@@ -242,6 +319,7 @@ def hybrid_search(
     user_circles: list[str] | None = None,
     domain: str | None = "household",
     is_admin: bool = False,
+    include_superseded: bool = False,
 ) -> list[dict[str, Any]]:
     q_vec = _try_embed_query(query)
     canonical_filter = resolve_entity_name(entity or person)
@@ -284,6 +362,13 @@ def hybrid_search(
                   )
                   AND (%s::text IS NULL OR COALESCE(d.domain, 'household') = %s)
                   AND (
+                      %s::boolean
+                      OR NOT EXISTS (
+                          SELECT 1 FROM documents sup
+                          WHERE sup.supersedes_document_id = d.id AND sup.status = 'processed'
+                      )
+                  )
+                  AND (
                       %s::text IS NULL
                       OR EXISTS (SELECT 1 FROM unnest(d.people) AS p WHERE lower(p) = lower(%s))
                       OR EXISTS (SELECT 1 FROM unnest(d.entities) AS ent WHERE lower(ent) = lower(%s))
@@ -302,6 +387,7 @@ def hybrid_search(
                     current_user,
                     domain_filter,
                     domain_filter,
+                    include_superseded,
                     canonical_filter,
                     canonical_filter,
                     canonical_filter,
@@ -314,7 +400,12 @@ def hybrid_search(
                     limit,
                 ),
             ).fetchall()
-            return [dict(r) for r in rows]
+            return apply_first_person_boost(
+                [dict(r) for r in rows],
+                query=query,
+                current_user=current_user,
+                score_key="rrf_score",
+            )
 
         _enable_hnsw_iterative_scan(conn)
         rows = conn.execute(
@@ -333,6 +424,13 @@ def hybrid_search(
                       OR (%s::text IS NOT NULL AND lower(COALESCE(d.owner_user, d.ingested_by, '')) = lower(%s))
                   )
                   AND (%s::text IS NULL OR COALESCE(d.domain, 'household') = %s)
+                  AND (
+                      %s::boolean
+                      OR NOT EXISTS (
+                          SELECT 1 FROM documents sup
+                          WHERE sup.supersedes_document_id = d.id AND sup.status = 'processed'
+                      )
+                  )
                   AND (
                       %s::text IS NULL
                       OR EXISTS (SELECT 1 FROM unnest(d.people) AS p WHERE lower(p) = lower(%s))
@@ -358,6 +456,13 @@ def hybrid_search(
                       OR (%s::text IS NOT NULL AND lower(COALESCE(d.owner_user, d.ingested_by, '')) = lower(%s))
                   )
                   AND (%s::text IS NULL OR COALESCE(d.domain, 'household') = %s)
+                  AND (
+                      %s::boolean
+                      OR NOT EXISTS (
+                          SELECT 1 FROM documents sup
+                          WHERE sup.supersedes_document_id = d.id AND sup.status = 'processed'
+                      )
+                  )
                   AND (
                       %s::text IS NULL
                       OR EXISTS (SELECT 1 FROM unnest(d.people) AS p WHERE lower(p) = lower(%s))
@@ -416,6 +521,7 @@ def hybrid_search(
                 current_user,
                 domain_filter,
                 domain_filter,
+                include_superseded,
                 canonical_filter,
                 canonical_filter,
                 canonical_filter,
@@ -433,6 +539,7 @@ def hybrid_search(
                 current_user,
                 domain_filter,
                 domain_filter,
+                include_superseded,
                 canonical_filter,
                 canonical_filter,
                 canonical_filter,
@@ -447,7 +554,8 @@ def hybrid_search(
         ).fetchall()
 
     items = [dict(r) for r in rows]
-    return filter_relevant_chunks(items, relative_dropoff=relative_dropoff)
+    filtered = filter_relevant_chunks(items, relative_dropoff=relative_dropoff)
+    return apply_first_person_boost(filtered, query=query, current_user=current_user, score_key="rrf_score")
 
 
 def filter_relevant_chunks(
@@ -521,6 +629,23 @@ def get_document_by_id(
             (str(document_id),),
         ).fetchall()
         doc["events"] = [dict(e) for e in events]
+
+        sup_row = conn.execute(
+            """
+            SELECT id, title, ingested_at
+            FROM documents
+            WHERE supersedes_document_id = %s::uuid
+              AND status = 'processed'
+            ORDER BY ingested_at DESC
+            LIMIT 1
+            """,
+            (str(document_id),),
+        ).fetchone()
+        doc["superseded_by"] = (
+            {"document_id": str(sup_row["id"]), "title": sup_row["title"], "ingested_at": sup_row["ingested_at"]}
+            if sup_row
+            else None
+        )
 
     if doc.get("s3_bucket") and doc.get("s3_key"):
         doc["file_url"] = f"/api/documents/{doc['id']}/file"

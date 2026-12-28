@@ -8,11 +8,74 @@ from uuid import UUID
 from pgvector import Vector
 from psycopg.errors import UniqueViolation
 
+from app.security import AccessScope
 from app.db import get_conn
 from app.embeddings import EmbeddingClient
 from app.schemas import DiscoveredEntity, EntityCreate, EntityUpdate, PersonCreate
+from app.services.household import normalize_circle, normalize_domain
 
 logger = logging.getLogger(__name__)
+
+# Generic one-word boilerplate names that should never auto-create durable directory stubs
+_NOISY_ENTITY_NAMES: frozenset[str] = frozenset(
+    {
+        "store",
+        "shop",
+        "clinic",
+        "doctor",
+        "dentist",
+        "hospital",
+        "pharmacy",
+        "company",
+        "vendor",
+        "provider",
+        "contractor",
+        "invoice",
+        "receipt",
+        "order",
+        "payment",
+        "bill",
+        "statement",
+        "policy",
+        "insurance",
+        "warranty",
+        "account",
+        "bank",
+        "home",
+        "house",
+        "family",
+        "household",
+        "customer",
+        "client",
+        "service",
+        "office",
+        "support",
+        "email",
+        "unknown",
+        "none",
+        "n/a",
+        "other",
+        "general",
+        "misc",
+    }
+)
+
+
+def is_noisy_stub_entity(item: DiscoveredEntity) -> bool:
+    """Return True if an auto-discovered entity looks like a low-value generic stub."""
+    name = (item.canonical_name or "").strip()
+    if len(name) < 3:
+        return True
+    norm = re.sub(r"[^a-z0-9\s]", " ", name.lower()).strip()
+    if not norm or norm in _NOISY_ENTITY_NAMES:
+        return True
+    words = norm.split()
+    if len(words) == 1 and words[0] in _NOISY_ENTITY_NAMES:
+        return True
+    # Pure numbers / order IDs / dates (e.g. "123456", "#88421")
+    if all(w.isdigit() for w in words):
+        return True
+    return False
 
 
 def build_entity_embedding_text(
@@ -65,16 +128,32 @@ def list_entities(
     entity_type: str | None = None,
     is_core: bool | None = None,
     search: str | None = None,
+    *,
+    current_user: str | None = None,
+    user_circles: list[str] | None = None,
+    domain: str | None = "household",
+    is_admin: bool = False,
 ) -> list[dict[str, Any]]:
     search_pattern = f"%{search.strip()}%" if search and search.strip() else None
+    domain_filter = None if domain in (None, "", "all") else normalize_domain(domain, "household")
+    scope = AccessScope.from_user(current_user, user_circles, is_admin=is_admin)
+    allowed_circles = scope.shared_circles_for_domain(domain_filter)
     with get_conn() as conn:
         rows = conn.execute(
             """
             SELECT
                 id, entity_type, canonical_name, aliases, description,
-                attributes, is_core, created_at, updated_at
+                attributes, is_core,
+                COALESCE(visibility, 'household') AS visibility,
+                COALESCE(domain, 'household') AS domain,
+                owner_user, created_at, updated_at
             FROM entities
-            WHERE (%s::text IS NULL OR entity_type = %s)
+            WHERE (
+                  COALESCE(visibility, 'household') = ANY(%s::text[])
+                  OR (%s::text IS NOT NULL AND lower(COALESCE(owner_user, '')) = lower(%s))
+              )
+              AND (%s::text IS NULL OR COALESCE(domain, 'household') = %s)
+              AND (%s::text IS NULL OR entity_type = %s)
               AND (%s::boolean IS NULL OR is_core = %s)
               AND (
                   %s::text IS NULL
@@ -85,6 +164,11 @@ def list_entities(
             ORDER BY is_core DESC, entity_type ASC, canonical_name ASC
             """,
             (
+                allowed_circles,
+                current_user,
+                current_user,
+                domain_filter,
+                domain_filter,
                 entity_type,
                 entity_type,
                 is_core,
@@ -98,23 +182,56 @@ def list_entities(
     return [dict(r) for r in rows]
 
 
-def list_core_entities() -> list[dict[str, Any]]:
-    return list_entities(is_core=True)
+def list_core_entities(
+    *,
+    current_user: str | None = None,
+    user_circles: list[str] | None = None,
+    domain: str | None = "household",
+    is_admin: bool = False,
+) -> list[dict[str, Any]]:
+    return list_entities(
+        is_core=True,
+        current_user=current_user,
+        user_circles=user_circles,
+        domain=domain,
+        is_admin=is_admin,
+    )
 
 
-def get_entity_by_id(entity_id: UUID | str) -> dict[str, Any] | None:
+def get_entity_by_id(
+    entity_id: UUID | str,
+    *,
+    current_user: str | None = None,
+    user_circles: list[str] | None = None,
+    is_admin: bool = False,
+    enforce_scope: bool = False,
+) -> dict[str, Any] | None:
     with get_conn() as conn:
         row = conn.execute(
             """
             SELECT
                 id, entity_type, canonical_name, aliases, description,
-                attributes, is_core, created_at, updated_at
+                attributes, is_core,
+                COALESCE(visibility, 'household') AS visibility,
+                COALESCE(domain, 'household') AS domain,
+                owner_user, created_at, updated_at
             FROM entities
             WHERE id = %s::uuid
             """,
             (str(entity_id),),
         ).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    ent = dict(row)
+    if enforce_scope or current_user is not None or user_circles is not None:
+        scope = AccessScope.from_user(current_user, user_circles, is_admin=is_admin)
+        ent_vis = str(ent.get("visibility") or "household")
+        ent_owner = ent.get("owner_user")
+        if not scope.can_mutate_or_delete(ent_owner, ent_owner):
+            domain_circles = scope.shared_circles_for_domain(ent.get("domain"))
+            if ent_vis not in domain_circles:
+                return None
+    return ent
 
 
 def resolve_entity_name(name: str | None) -> str | None:
@@ -198,34 +315,51 @@ def _find_matching_entity(
     entity_type: str,
     aliases: list[str],
     candidate_vec: Vector | None = None,
+    *,
+    domain: str = "household",
+    visibility: str = "household",
 ) -> dict[str, Any] | None:
-    # 1. Exact canonical_name or alias match across all entities
+    norm_dom = normalize_domain(domain, "household")
+    norm_vis = normalize_circle(visibility, "household")
+    # 1. Exact canonical_name or alias match within the same domain & visibility scope
     candidates = [canonical_name, *aliases]
     for cand in candidates:
         row = conn.execute(
             """
             SELECT id, entity_type, canonical_name, aliases, description,
-                   attributes, is_core, (embedding IS NOT NULL) AS has_embedding
+                   attributes, is_core,
+                   COALESCE(visibility, 'household') AS visibility,
+                   COALESCE(domain, 'household') AS domain,
+                   owner_user, (embedding IS NOT NULL) AS has_embedding
             FROM entities
-            WHERE lower(canonical_name) = lower(%s)
-               OR EXISTS (SELECT 1 FROM unnest(aliases) AS a WHERE lower(a) = lower(%s))
+            WHERE COALESCE(domain, 'household') = %s
+              AND COALESCE(visibility, 'household') = %s
+              AND (
+                  lower(canonical_name) = lower(%s)
+                  OR EXISTS (SELECT 1 FROM unnest(aliases) AS a WHERE lower(a) = lower(%s))
+              )
             LIMIT 1
             """,
-            (cand, cand),
+            (norm_dom, norm_vis, cand, cand),
         ).fetchone()
         if row:
             return dict(row)
 
-    # 2. Normalized & substring phrase match within the same entity_type
+    # 2. Normalized & substring phrase match within the same entity_type, domain & visibility
     norm_cand = _normalize_entity_phrase(canonical_name)
     same_type_rows = conn.execute(
         """
         SELECT id, entity_type, canonical_name, aliases, description,
-               attributes, is_core, (embedding IS NOT NULL) AS has_embedding
+               attributes, is_core,
+               COALESCE(visibility, 'household') AS visibility,
+               COALESCE(domain, 'household') AS domain,
+               owner_user, (embedding IS NOT NULL) AS has_embedding
         FROM entities
         WHERE entity_type = %s
+          AND COALESCE(domain, 'household') = %s
+          AND COALESCE(visibility, 'household') = %s
         """,
-        (entity_type,),
+        (entity_type, norm_dom, norm_vis),
     ).fetchall()
 
     for r in same_type_rows:
@@ -248,22 +382,27 @@ def _find_matching_entity(
             if shorter in longer.split():
                 return dict(r)
 
-    # 3. High-confidence vector cosine similarity within the same entity_type
+    # 3. High-confidence vector cosine similarity within the same entity_type, domain & visibility
     if candidate_vec is not None and entity_type in DURABLE_AUTO_CREATE_TYPES:
         max_dist = 0.08 if entity_type == "vehicle" else 0.14
         sim_row = conn.execute(
             """
             SELECT id, entity_type, canonical_name, aliases, description,
-                   attributes, is_core, (embedding IS NOT NULL) AS has_embedding,
+                   attributes, is_core,
+                   COALESCE(visibility, 'household') AS visibility,
+                   COALESCE(domain, 'household') AS domain,
+                   owner_user, (embedding IS NOT NULL) AS has_embedding,
                    (embedding <=> %s) AS dist
             FROM entities
             WHERE entity_type = %s
+              AND COALESCE(domain, 'household') = %s
+              AND COALESCE(visibility, 'household') = %s
               AND embedding IS NOT NULL
               AND (embedding <=> %s) <= %s
             ORDER BY embedding <=> %s ASC
             LIMIT 1
             """,
-            (candidate_vec, entity_type, candidate_vec, max_dist, candidate_vec),
+            (candidate_vec, entity_type, norm_dom, norm_vis, candidate_vec, max_dist, candidate_vec),
         ).fetchone()
         if sim_row:
             return dict(sim_row)
@@ -359,17 +498,25 @@ def merge_entities(source_id: UUID | str, target_id: UUID | str) -> dict[str, An
     return dict(row) if row else None
 
 
-def upsert_derived_entities(discovered: list[DiscoveredEntity]) -> list[dict[str, Any]]:
-    """Smartly merge or create durable household entities derived from ingested notes/files."""
+def upsert_derived_entities(
+    discovered: list[DiscoveredEntity],
+    *,
+    visibility: str = "household",
+    domain: str = "household",
+    owner_user: str | None = None,
+) -> list[dict[str, Any]]:
+    """Smartly merge or create durable scoped entities derived from ingested notes/files."""
     if not discovered:
         return []
 
+    norm_vis = normalize_circle(visibility, "household")
+    norm_dom = normalize_domain(domain, "household")
     results: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
     for item in discovered:
         name = item.canonical_name.strip()
-        if not name:
+        if not name or is_noisy_stub_entity(item):
             continue
         aliases = _clean_aliases([a for a in item.aliases if a.strip().lower() != name.lower()])
         attrs = _clean_attributes(item.attributes)
@@ -390,7 +537,13 @@ def upsert_derived_entities(discovered: list[DiscoveredEntity]) -> list[dict[str
 
         with get_conn() as conn:
             existing = _find_matching_entity(
-                conn, name, item.entity_type, aliases, candidate_vec=initial_vec
+                conn,
+                name,
+                item.entity_type,
+                aliases,
+                candidate_vec=initial_vec,
+                domain=norm_dom,
+                visibility=norm_vis,
             )
 
         if existing:
@@ -444,7 +597,10 @@ def upsert_derived_entities(discovered: list[DiscoveredEntity]) -> list[dict[str
                         embedding_model = COALESCE(%s, embedding_model)
                     WHERE id = %s::uuid
                     RETURNING id, entity_type, canonical_name, aliases, description,
-                              attributes, is_core, created_at, updated_at
+                              attributes, is_core,
+                              COALESCE(visibility, 'household') AS visibility,
+                              COALESCE(domain, 'household') AS domain,
+                              owner_user, created_at, updated_at
                     """,
                     (
                         merged_aliases,
@@ -473,11 +629,15 @@ def upsert_derived_entities(discovered: list[DiscoveredEntity]) -> list[dict[str
                     """
                     INSERT INTO entities (
                         entity_type, canonical_name, aliases, description,
-                        attributes, is_core, embedding, embedding_model
+                        attributes, is_core, visibility, domain, owner_user,
+                        embedding, embedding_model
                     )
-                    VALUES (%s, %s, %s, %s, %s::jsonb, false, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s::jsonb, false, %s, %s, %s, %s, %s)
                     RETURNING id, entity_type, canonical_name, aliases, description,
-                              attributes, is_core, created_at, updated_at
+                              attributes, is_core,
+                              COALESCE(visibility, 'household') AS visibility,
+                              COALESCE(domain, 'household') AS domain,
+                              owner_user, created_at, updated_at
                     """,
                     (
                         item.entity_type,
@@ -485,6 +645,9 @@ def upsert_derived_entities(discovered: list[DiscoveredEntity]) -> list[dict[str
                         aliases,
                         desc,
                         json.dumps(attrs),
+                        norm_vis,
+                        norm_dom,
+                        owner_user,
                         vec,
                         embed_model,
                     ),
@@ -501,9 +664,11 @@ def upsert_derived_entities(discovered: list[DiscoveredEntity]) -> list[dict[str
     return results
 
 
-def create_entity(payload: EntityCreate) -> dict[str, Any]:
+def create_entity(payload: EntityCreate, *, owner_user: str | None = None) -> dict[str, Any]:
     canonical_name = payload.canonical_name.strip()
     aliases = _clean_aliases(payload.aliases)
+    norm_vis = normalize_circle(getattr(payload, "visibility", "household"), "household")
+    norm_dom = normalize_domain(getattr(payload, "domain", "household"), "household")
     embed_text = build_entity_embedding_text(
         canonical_name=canonical_name,
         entity_type=payload.entity_type,
@@ -519,12 +684,16 @@ def create_entity(payload: EntityCreate) -> dict[str, Any]:
                 """
                 INSERT INTO entities (
                     entity_type, canonical_name, aliases, description,
-                    attributes, is_core, embedding, embedding_model
+                    attributes, is_core, visibility, domain, owner_user,
+                    embedding, embedding_model
                 )
-                VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s)
                 RETURNING
                     id, entity_type, canonical_name, aliases, description,
-                    attributes, is_core, created_at, updated_at
+                    attributes, is_core,
+                    COALESCE(visibility, 'household') AS visibility,
+                    COALESCE(domain, 'household') AS domain,
+                    owner_user, created_at, updated_at
                 """,
                 (
                     payload.entity_type,
@@ -533,6 +702,9 @@ def create_entity(payload: EntityCreate) -> dict[str, Any]:
                     payload.description,
                     json.dumps(payload.attributes or {}),
                     payload.is_core,
+                    norm_vis,
+                    norm_dom,
+                    owner_user,
                     vec,
                     embed_model,
                 ),
@@ -719,10 +891,19 @@ def lookup_entity(
     query: str = "",
     entity_type: str | None = None,
     limit: int = 10,
+    *,
+    current_user: str | None = None,
+    user_circles: list[str] | None = None,
+    domain: str | None = "household",
+    is_admin: bool = False,
 ) -> list[dict[str, Any]]:
     cleaned = (query or "").strip()
     if not cleaned and not entity_type:
         return []
+
+    domain_filter = None if domain in (None, "", "all") else normalize_domain(domain, "household")
+    scope = AccessScope.from_user(current_user, user_circles, is_admin=is_admin)
+    allowed_circles = scope.shared_circles_for_domain(domain_filter)
 
     if not cleaned and entity_type:
         with get_conn() as conn:
@@ -736,13 +917,20 @@ def lookup_entity(
                     description,
                     attributes,
                     is_core,
+                    COALESCE(visibility, 'household') AS visibility,
+                    COALESCE(domain, 'household') AS domain,
                     1.0::numeric AS score
                 FROM entities
                 WHERE entity_type = %s
+                  AND (
+                      COALESCE(visibility, 'household') = ANY(%s::text[])
+                      OR (%s::text IS NOT NULL AND lower(COALESCE(owner_user, '')) = lower(%s))
+                  )
+                  AND (%s::text IS NULL OR COALESCE(domain, 'household') = %s)
                 ORDER BY is_core DESC, canonical_name ASC
                 LIMIT %s
                 """,
-                (entity_type, limit),
+                (entity_type, allowed_circles, current_user, current_user, domain_filter, domain_filter, limit),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -767,6 +955,8 @@ def lookup_entity(
                     description,
                     attributes,
                     is_core,
+                    COALESCE(visibility, 'household') AS visibility,
+                    COALESCE(domain, 'household') AS domain,
                     CASE
                         WHEN lower(canonical_name) = lower(%s)
                           OR EXISTS (SELECT 1 FROM unnest(aliases) AS a WHERE lower(a) = lower(%s))
@@ -787,6 +977,11 @@ def lookup_entity(
                     END AS vector_score
                 FROM entities
                 WHERE (%s::text IS NULL OR entity_type = %s)
+                  AND (
+                      COALESCE(visibility, 'household') = ANY(%s::text[])
+                      OR (%s::text IS NOT NULL AND lower(COALESCE(owner_user, '')) = lower(%s))
+                  )
+                  AND (%s::text IS NULL OR COALESCE(domain, 'household') = %s)
             )
             SELECT
                 id,
@@ -796,6 +991,8 @@ def lookup_entity(
                 description,
                 attributes,
                 is_core,
+                visibility,
+                domain,
                 round(GREATEST(lexical_score, trgm_score, vector_score)::numeric, 4) AS score
             FROM scored
             WHERE %s::text IS NOT NULL
@@ -817,6 +1014,11 @@ def lookup_entity(
                 q_vec,
                 entity_type,
                 entity_type,
+                allowed_circles,
+                current_user,
+                current_user,
+                domain_filter,
+                domain_filter,
                 entity_type,
                 limit,
             ),
