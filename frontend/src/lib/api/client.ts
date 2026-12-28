@@ -470,6 +470,36 @@ export const api = {
 		return apiFetch<void>(`/api/documents/${documentId}`, { method: 'DELETE' });
 	},
 
+	supersedeDocument(
+		documentId: string,
+		supersedesDocumentId: string,
+		force = false
+	): Promise<{
+		ok: boolean;
+		document_id: string;
+		supersedes_document_id: string;
+		superseded_title?: string | null;
+		active_now?: boolean;
+	}> {
+		return apiFetch(`/api/documents/${documentId}/supersede`, {
+			method: 'POST',
+			body: JSON.stringify({
+				supersedes_document_id: supersedesDocumentId,
+				force
+			})
+		});
+	},
+
+	clearDocumentSupersede(documentId: string): Promise<{
+		ok: boolean;
+		document_id: string;
+		cleared_supersedes_document_id: string | null;
+	}> {
+		return apiFetch(`/api/documents/${documentId}/supersede`, {
+			method: 'DELETE'
+		});
+	},
+
 	refineDocument(
 		documentId: string,
 		payload: {

@@ -47,6 +47,7 @@ DB_MUTATING_TOOLS: frozenset[str] = frozenset(
     {
         "save_note",
         "update_note",
+        "supersede_document",
         "create_task",
         "update_task",
         "add_list_items",
