@@ -31,7 +31,13 @@ from app.services.household import (
     normalize_circle,
     shared_circles_for_sql,
 )
-from app.services.ingest import ingest_file_from_path, ingest_note, refine_document
+from app.services.ingest import (
+    clear_document_supersede,
+    ingest_file_from_path,
+    ingest_note,
+    refine_document,
+    supersede_document,
+)
 from app.services.kitchen import (
     adapt_recipe,
     add_list_items,
@@ -476,6 +482,7 @@ def _build_tool_executor(
                 current_user=current_user,
                 user_circles=user_circles,
                 domain="household",
+                include_superseded=bool(args.get("include_superseded", False)),
             )
             for item in results:
                 if item.get("document_id"):
@@ -506,6 +513,7 @@ def _build_tool_executor(
                 current_user=current_user,
                 user_circles=user_circles,
                 domain="household",
+                include_superseded=bool(args.get("include_superseded", False)),
             )
             for item in results:
                 doc_key = str(item["document_id"])
@@ -562,6 +570,9 @@ def _build_tool_executor(
                 query=args.get("query", ""),
                 entity_type=args.get("entity_type"),
                 limit=int(args.get("limit", 10)),
+                current_user=current_user,
+                user_circles=user_circles,
+                domain="household",
             )
             _record_engine(name, args, result)
             return result
@@ -639,6 +650,58 @@ def _build_tool_executor(
                 "events_created": res.events_created,
                 "derived_entities": [d.get("canonical_name") for d in res.derived_entities],
             }
+
+        if allow_capture and name == "supersede_document":
+            new_doc_id = str(args.get("new_document_id") or "").strip()
+            old_doc_id = str(args.get("old_document_id") or "").strip()
+            undo = bool(args.get("undo", False))
+            if not new_doc_id:
+                return {
+                    "error": "new_document_id is required.",
+                    "hint": "Call hybrid_search first to locate the exact document UUIDs.",
+                }
+            decision = engine.evaluate_before(name, args, default_visibility=default_visibility)
+            if not decision.allowed:
+                return decision.to_error_payload()
+            try:
+                new_uuid = UUID(new_doc_id)
+                if undo:
+                    res = clear_document_supersede(
+                        new_uuid,
+                        current_user=current_user,
+                        user_circles=user_circles,
+                    )
+                    if not res:
+                        return {
+                            "error": f"Document '{new_doc_id}' not found or not accessible.",
+                            "hint": "Verify the document UUID with hybrid_search(include_superseded=true).",
+                        }
+                    return {"restored": True, **res}
+
+                if not old_doc_id:
+                    return {
+                        "error": "old_document_id is required when undo is false.",
+                        "hint": "Pass both new_document_id and old_document_id, or pass undo=true to clear an existing link.",
+                    }
+                old_uuid = UUID(old_doc_id)
+                res = supersede_document(
+                    new_uuid,
+                    old_uuid,
+                    current_user=current_user,
+                    user_circles=user_circles,
+                    force=bool(args.get("force", False)),
+                )
+            except ValueError as exc:
+                return {
+                    "error": str(exc),
+                    "hint": "Check that both UUIDs are valid, in the same domain, and not narrowing visibility from household to private.",
+                }
+            if not res:
+                return {
+                    "error": "One or both documents were not found or are not accessible.",
+                    "hint": "Call hybrid_search to confirm both document UUIDs are visible to this user.",
+                }
+            return {"superseded": True, **res}
 
         if allow_capture and name == "offer_quick_replies":
             raw_opts = args.get("options") or []

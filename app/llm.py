@@ -82,6 +82,7 @@ Guidelines:
 - For "when was the last time...", "most recent...", or timeline questions, call `query_events` first AND also run `hybrid_search` if you want supporting context or if no structured event matches.
 - For household inventory or standing-fact questions (e.g. "What cars do I/we own?", "What appliances/policies/providers do we have?", microchips, filter sizes, phone numbers, specs), call `lookup_entity` (with `entity_type` when applicable) AND run `hybrid_search` so both directory entries and raw notes are checked.
 - Use `get_document` when a snippet looks relevant and you need the full original text.
+- For historical comparisons or questions about older revisions/past years (e.g., "compare the first quote to the revised quote" or "what did we pay for insurance last year?"), pass `include_superseded=true` to `hybrid_search` or `query_events`.
 - Clearly distinguish between unaccepted proposals/quotes/plans and confirmed decisions or completed work when both exist in the records.
 - Be concise and direct. Always cite exact dates, providers/locations, and document titles when available.
 - If the records do not contain the answer, say so clearly rather than speculating.
@@ -111,6 +112,10 @@ Conversational Capture, Tasks & Kitchen Rules (Active in Chat):
     2. If the note is CLEAR and SELF-CONTAINED, call `save_note` IMMEDIATELY — do NOT ask unnecessary follow-up questions.
     3. ONLY when there is a CONCRETE, HIGH-VALUE AMBIGUITY grounded in existing records (e.g. a quote with multiple options/prices, or multiple matching vehicles/pets), call `offer_quick_replies` with 2–4 concrete choices PLUS `"Save note as-is"`, and ask ONE brief clarifying question.
     4. When correcting/refining a note already saved earlier in this thread (`[Saved record id=...]`), call `update_note` in place.
+- **Superseding Replaced Records (`supersede_document`):**
+  - ONLY call `supersede_document` when the user explicitly states or confirms that a newer record replaces an older one (e.g., a renewed insurance policy replacing last year's policy, Quote v2 replacing Quote v1 from the same contractor, a rescheduled flight itinerary, or an updated prescription).
+  - NEVER silently supersede competing quotes from different vendors or distinct chronological visits/appointments.
+  - If the user says they linked the wrong record or wants the older version back in active search, call `supersede_document` with `undo=true`.
 """
 
 STYLE_INSTRUCTIONS: dict[str, str] = {
@@ -127,6 +132,7 @@ TOOL_STATUS_LABELS: dict[str, str] = {
     "get_document": "Reading full source document",
     "save_note": "Saving note to Krakari",
     "update_note": "Updating saved note",
+    "supersede_document": "Updating superseded record link",
     "offer_quick_replies": "Preparing quick choices",
     "create_task": "Adding task",
     "list_tasks": "Checking open tasks",
@@ -205,6 +211,10 @@ RAG_TOOLS: list[dict[str, Any]] = [
                         "type": "integer",
                         "description": "Max events to return (default 8)",
                     },
+                    "include_superseded": {
+                        "type": "boolean",
+                        "description": "Set true ONLY when the user asks about older/superseded revisions or historical comparisons (default false returns active records only)",
+                    },
                 },
                 "required": ["query"],
             },
@@ -240,6 +250,10 @@ RAG_TOOLS: list[dict[str, Any]] = [
                     "limit": {
                         "type": "integer",
                         "description": "Max chunks to return (default 8)",
+                    },
+                    "include_superseded": {
+                        "type": "boolean",
+                        "description": "Set true ONLY when the user asks about older/superseded versions or comparing historical revisions (default false returns active records only)",
                     },
                 },
                 "required": ["query"],
@@ -390,6 +404,41 @@ CAPTURE_TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["document_id", "updated_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "supersede_document",
+            "description": (
+                "Mark a newer document as superseding an older replaced record (such as a renewed insurance policy, "
+                "a revised quote from the same vendor, a rescheduled flight, or updated dosage instructions) so the "
+                "older record is archived from default search while staying available in history. Pass undo=true to "
+                "remove a supersede link and restore the older record. ONLY call when the user explicitly confirms "
+                "the replacement."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "new_document_id": {
+                        "type": "string",
+                        "description": "UUID of the newer replacement document (or the document whose supersede link should be cleared when undo=true)",
+                    },
+                    "old_document_id": {
+                        "type": "string",
+                        "description": "UUID of the older replaced document to archive from default search (required unless undo=true)",
+                    },
+                    "undo": {
+                        "type": "boolean",
+                        "description": "Set true to clear the supersede link on new_document_id and restore the older document to active search",
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Set true only if explicitly replacing an existing supersede link on new_document_id",
+                    },
+                },
+                "required": ["new_document_id"],
             },
         },
     },

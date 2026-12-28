@@ -7,9 +7,11 @@
 		ExternalLink,
 		FileText,
 		Globe,
+		History,
 		Loader2,
 		Lock,
 		Pencil,
+		RotateCcw,
 		ShoppingCart,
 		Tag,
 		Trash2,
@@ -38,6 +40,7 @@
 	let error = $state<string | null>(null);
 	let deleting = $state<boolean>(false);
 	let togglingVisibility = $state<boolean>(false);
+	let clearingSupersede = $state<boolean>(false);
 	let addingGroceries = $state<boolean>(false);
 	let groceryToast = $state<string | null>(null);
 
@@ -159,6 +162,21 @@
 			error = err instanceof Error ? err.message : 'Failed to update visibility';
 		} finally {
 			togglingVisibility = false;
+		}
+	}
+
+	async function handleClearSupersede(targetDocumentId: string) {
+		if (!doc || clearingSupersede) return;
+		clearingSupersede = true;
+		error = null;
+		try {
+			await api.clearDocumentSupersede(targetDocumentId);
+			doc = await api.getDocument(doc.id);
+			appState.notifyRecordsChanged();
+		} catch (err) {
+			error = err instanceof Error ? err.message : 'Failed to restore superseded record';
+		} finally {
+			clearingSupersede = false;
 		}
 	}
 
@@ -286,6 +304,77 @@
 				{/if}
 
 				{#if doc}
+					{#if doc.superseded_by}
+						<div
+							class="rounded-2xl border border-amber-300/90 bg-amber-50/90 p-3.5 text-xs text-amber-950 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-200"
+						>
+							<div class="flex items-start gap-2">
+								<History class="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
+								<div class="min-w-0 flex-1 space-y-2">
+									<p class="leading-relaxed">
+										<span class="font-semibold">Superseded</span> by
+										<span class="font-semibold">
+											{doc.superseded_by.title || 'a newer record'}
+										</span>
+										— archived from default search while preserved in history.
+									</p>
+									<div class="flex flex-wrap items-center gap-2">
+										<button
+											type="button"
+											onclick={() =>
+												doc?.superseded_by &&
+												appState.openSourceDrawer(doc.superseded_by.document_id)}
+											class="inline-flex items-center gap-1 rounded-lg bg-amber-700 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-amber-800 dark:bg-amber-600 dark:text-stone-950 dark:hover:bg-amber-500"
+										>
+											<ExternalLink class="h-3 w-3" />
+											<span>Open Newer Version</span>
+										</button>
+										<button
+											type="button"
+											disabled={clearingSupersede}
+											onclick={() =>
+												doc?.superseded_by &&
+												handleClearSupersede(doc.superseded_by.document_id)}
+											class="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 transition hover:bg-amber-100/70 disabled:opacity-50 dark:border-amber-500/40 dark:bg-stone-900 dark:text-amber-200 dark:hover:bg-stone-800"
+										>
+											<RotateCcw class="h-3 w-3" />
+											<span>{clearingSupersede ? 'Restoring…' : 'Restore Record'}</span>
+										</button>
+									</div>
+								</div>
+							</div>
+						</div>
+					{:else if doc.supersedes_document_id}
+						<div
+							class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-stone-200/90 bg-white px-3.5 py-2.5 text-xs text-stone-600 dark:border-stone-800 dark:bg-[#222220] dark:text-stone-300"
+						>
+							<div class="flex items-center gap-1.5">
+								<History class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+								<span>Replaces an earlier archived record</span>
+							</div>
+							<div class="flex items-center gap-1.5">
+								<button
+									type="button"
+									onclick={() =>
+										doc?.supersedes_document_id &&
+										appState.openSourceDrawer(doc.supersedes_document_id)}
+									class="rounded-lg border border-stone-200 px-2 py-1 text-[11px] font-medium text-stone-700 hover:bg-stone-100 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
+								>
+									View Older
+								</button>
+								<button
+									type="button"
+									disabled={clearingSupersede}
+									onclick={() => doc && handleClearSupersede(doc.id)}
+									class="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 text-[11px] font-medium text-stone-600 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700 dark:text-stone-300 dark:hover:bg-stone-800"
+								>
+									<RotateCcw class="h-3 w-3" />
+									<span>{clearingSupersede ? 'Undoing…' : 'Undo Link'}</span>
+								</button>
+							</div>
+						</div>
+					{/if}
+
 					{#if editing}
 						<form
 							onsubmit={(e) => {
