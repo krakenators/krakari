@@ -54,12 +54,12 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 > **Goal:** Strengthen Krakari's core household agentic harness — faster multi-tool execution, higher provider cache hit rates, regression-tested tool routing, and long-horizon memory accuracy across years of family data.
 
 - [ ] **Phase H1 — Harness Speed, Prompt Caching & Behavioral Evals *(Quick Wins before Phase 5)*:**
-  - [ ] **Parallel Read-Only Tool Execution (`app/llm.py`):** Run concurrent read-only tool calls within a turn in parallel while keeping mutating tools sequential so Phase S4 `AgentPolicyEngine` taint ordering stays deterministic
-  - [ ] **Prompt-Cache-Friendly Prefix Layout & Deterministic Tool Order (`app/llm.py`, `app/services/chat.py`):** Keep static instructions and deterministically ordered tool schemas at the leading prefix and place dynamic per-turn context (date, active user/circles, connected accounts) at the tail to maximize KV-cache hit rates across `LLMRouter` providers
-  - [ ] **Actionable Tool Errors ("ACI") & Compact Payloads:** Return structured recovery hints on empty results or ID mismatches (e.g., matching task IDs/titles or suggested search terms) and bound noisy tool outputs to eliminate wasted retry rounds as connectors scale
+  - [x] **Parallel Read-Only Tool Execution (`app/llm.py`):** Run concurrent read-only tool calls within a turn in parallel while keeping mutating tools sequential so Phase S4 `AgentPolicyEngine` taint ordering stays deterministic *(live on `:dev`)*
+  - [x] **Prompt-Cache-Friendly Prefix Layout & Deterministic Tool Order (`app/llm.py`, `app/services/chat.py`):** Keep static instructions and deterministically ordered tool schemas at the leading prefix and place dynamic per-turn context (date, active user/circles, connected accounts) at the tail to maximize KV-cache hit rates across `LLMRouter` providers *(live on `:dev`)*
+  - [x] **Actionable Tool Errors ("ACI") & Compact Payloads:** Return structured recovery hints on empty results or ID mismatches (e.g., matching task IDs/titles or suggested search terms) and bound noisy tool outputs to eliminate wasted retry rounds as connectors scale *(live on `:dev`)*
   - [ ] **Household Golden Behavioral Eval Suite *(Sibling to Phase S3 `ai-security-evals.yml`)*:** Maintain a 25–30 case anonymized behavioral eval verifying tool selection, circle-visibility enforcement, and non-hallucination on missing records so `LLM_MODEL` swaps and prompt edits can be validated automatically
 - [ ] **Phase H2 — Long-Horizon Memory Hygiene & Proactive Triggers *(Enables Phase 3 Scale & Phase 5/6)*:**
-  - [ ] **Fact & Record Superseding (`supersedes` via `object_links` / `superseded_by`):** Allow newer records (rescheduled flights, updated insurance cards, switched doctors) to supersede older ones so hybrid RAG stops retrieving stale facts alongside current truth
+  - [x] **Fact & Record Superseding (`supersedes` via `object_links` / `superseded_by`):** Explicit superseding with anti-over-superseding guards (caller-visible & same-domain checks, no narrower-visibility hiding, cycle detection, 1-click undo), `supersede_document` & `include_superseded` chat tools, and Source Drawer banner/restore UI so hybrid RAG stops retrieving stale revisions alongside current truth *(live on `:dev`)*
   - [ ] **Rolling Long-Thread Compaction (`app/services/chat.py`):** Replace fixed `prior_messages[-10:]` slicing with a rolling pinned summary of older turns so long planning, Deep Research (Phase 5), and Health/Finance (Phase 6) threads retain early context
   - [ ] **Proactive Event → Approval-Card Loop *(Paired with Phase 3 `domain_events` Outbox)*:** Route automated pipe triggers (e.g., school permission slips, travel confirmations, or bills landing in shared Gmail) into confirmation-gated `ActionConfirmCard` proposals for 1-tap family approval
 
@@ -112,8 +112,8 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 - [x] Build pluggable notification & daily digest delivery engine (`008_notifications_and_prefs`, `app/services/notifications.py`, `app/routers/notifications.py`, 60s worker scheduler, Settings UI, unified Home Briefing landing page, and self-hosted `ntfy.example.com`) supporting **ntfy**, **Native PWA Web Push (VAPID)**, and **HTML Email** with HMAC-signed 1-tap action links *(live in prod `v0.7.0`)*
 - [x] Zero-config Native PWA Web Push via auto-bootstrapped VAPID keys (Phase 2E, Migration `009`) — default push experience with zero external mail accounts *(live in prod `v0.8.0`)*
 - [ ] *(Optional — if HTML email digests are desired)* Replace personal Gmail App Password SMTP with a scoped, send-only platform email option: **Amazon SES** on `example.com` (Route 53 DKIM/SPF, sandbox mode for verified family recipients) and/or a lightweight **Resend HTTPS API** sender (port `443`, no outbound SMTP `587` required)
-- [ ] Add first-person relevance boost in `hybrid_search` / `query_events` (*"my calendar"*, *"my car"*, *"my doctor"*)
-- [ ] Add 1-tap `For Me` | `Household` | `Private` lens pills on Timeline & Library
+- [x] Add first-person relevance boost in `hybrid_search` / `query_events` (*"my calendar"*, *"my car"*, *"my doctor"*) *(live on `:dev`)*
+- [x] Add 1-tap `All` | `For Me` | `Household` | `Private` lens pills on Vault Timeline & Documents *(live on `:dev`)*
 - [x] Add lightweight **Settings & Admin → Connections & Sync Health** views (connector status, policy config, last sync cursor, test/sync-now)
 
 ### Phase 4B — Kitchen Deals, Circulars & Deal-Driven Meal Planning (`domain = 'kitchen'`)
@@ -229,9 +229,23 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 ## Future Enhancements — Multi-Role Household & Platform Polish
 > **Goal:** Not required for day-to-day parent use today, but high-leverage enhancements that evolve Krakari from a great two-parent hub into an effortless, airtight operating system for a full multi-role household (parents, kids, nannies, housekeepers, and guests) while keeping the codebase lean and auditable over years of growth.
 
+### Platform Leap — Out-of-Browser Capture, Proactive Routines & Shared Family Presence
+> **Goal:** Close the everyday usability gap between a power-user household vault and an effortless, always-present family operating system — meeting family members where they already are instead of requiring them to remember to open a web tab.
+
+- [ ] **Zero-Friction Out-of-Browser Capture Channels:**
+  - Package 1-tap **iOS & Android Share Sheet Shortcuts** (photo, PDF, webpage, or voice note straight into `/api/ingest/file` / OmniComposer)
+  - Add a dedicated **inbound email-forwarder address** (e.g., forward a flyer, receipt, or school notice directly into `capture_router.dispatch_capture()` with zero label setup)
+  - Add an optional **Messaging Bridge (Telegram / WhatsApp / SMS)** backed by the same `CaptureDomainRegistry` and circle-visibility guards so anyone in the family can text a photo or quick question and walk away
+- [ ] **Proactive Household Routines & Scheduled Nudges:**
+  - Add user-configurable **scheduled agent routines** (cron/event-driven jobs running on `krakari-worker`, e.g., Sunday evening week-ahead preview, weekly circular deal check, monthly home-maintenance reminder)
+  - Upgrade morning/evening push digests (`ntfy` / Native PWA Web Push) into contextual proactive nudges blending weather, schedule changes, due tasks, pet/medication schedules, and active grocery deal matches — shifting Krakari from pull-only Q&A to a proactive chief of staff
+- [ ] **True Multi-User Family Space & Kitchen Wall Kiosk Mode:**
+  - Add **shared interactive family chat channels** with `@krakari` mentions alongside private 1:1 threads so spouses and family members can coordinate in the same conversation and pull Krakari in on demand
+  - Build a dedicated, distraction-free **Kitchen Wall / Tablet "Today" Kiosk Mode** (daily calendar, dinner plan, chores/tasks, grocery highlights, and countdowns — Hearth/Skylight-style on any spare tablet at $0 extra software cost) paired with the scoped Kid / Nanny / Housekeeper household roles below
+
 ### Multi-Role Household & Staff Experience *(Parents, Kids, Nanny & Housekeeper)*
 - [ ] **Explicit Least-Privilege Circle Membership (`app/services/household.py`):** Remove the unconditional `"household"` grant from `shared_circles_for_sql()` so scoped roles (`caregivers`, `housekeeping`, `kids`, `guests`) only see circles explicitly assigned to them — keeping quotes, travel itineraries, medical bills, and parent records isolated from staff accounts
-- [ ] **Enforce `visibility` & `domain` Scoping on `entities` (`app/services/entities.py`, `app/routers/entities.py`):** Wire migration `006`'s existing `entities.visibility` and `entities.domain` columns into `list_entities`, `get_entity_by_id`, `lookup_entity`, `upsert_derived_entities`, and LLM ontology prompt generation so private, financial, health, and parent entities never leak across circles
+- [x] **Enforce `visibility` & `domain` Scoping on `entities` (`app/services/entities.py`, `app/routers/entities.py`, `app/services/chat.py`):** Wired migration `006`'s existing `entities.visibility` and `entities.domain` columns into `list_entities`, `list_core_entities`, `get_entity_by_id`, `lookup_entity`, and `upsert_derived_entities` so private, financial, health, and parent entities stay scoped per caller *(live on `:dev`)*
 - [ ] **Role Capabilities, Nav Scoping & AI Spend Guardrails:** Add lightweight per-role capabilities (`allowed_domains`, `can_delete_shared`, `can_capture_docs`, `can_use_ai_chat`, optional daily LLM quota) and hide inaccessible nav tabs so a housekeeper or young child gets a calm, focused 2-screen mobile experience instead of the full parent command center
 - [ ] **Sub-Calendar Circle Mapping:** Map specific Google sub-calendars (e.g., `Kids & School` → `caregivers`, `House & Maintenance` → `housekeeping`) into role-scoped Daily Briefings instead of exposing an entire shared family calendar
 - [ ] **Shift Handoff & Issue Reporting Loop:** Low-friction 1-tap **"Leave a Handoff / Report an Issue"** flow (note + optional photo) for nannies and housekeepers that surfaces on both parents' evening Briefing and optionally proposes follow-up tasks (e.g., leaky guest sink, school poster board)
@@ -240,14 +254,14 @@ Instead of hardcoding two users or a binary `private`/`household` split, access 
 - [ ] **1-Click Staff Offboarding:** Single Admin action that deactivates the member, revokes all active sessions and Web Push subscriptions immediately, records their circle access history, and preserves notes/list items they contributed
 
 ### Backend Architecture Consolidation & Hygiene
-- [ ] **Unify `LLMClient` & `LLMRouter` (`app/llm.py`, `app/llm_router.py`):** Consolidate the two parallel OpenAI/Anthropic/PII-Shield/JSON-rehydration stacks into one shared transport layer with reused HTTP client pools and uniform provider support (so Anthropic, Gemini, OpenAI, and Ollama work identically across chat, extraction, and recipes)
+- [x] **Unify `LLMClient` & `LLMRouter` (`app/llm.py`, `app/llm_router.py`):** Consolidated OpenAI client pooling, PII Shield redaction, and Prometheus metrics into a shared `execute_openai_completion()` / `get_openai_client()` transport layer *(live on `:dev`)*
 - [ ] **Complete `ToolRegistry` Migration & Service Decomposition (`app/services/chat.py`, `ingest.py`, `connectors.py`):** Move the remaining ~540-line `_build_tool_executor()` built-in tool closures out of `chat.py` into self-contained `ToolRegistry` registrations (mirroring `kitchen_deals.py` and `kitchen_recipes.py`) and split oversized monolith modules into focused files
-- [ ] **Entity Ontology Hygiene & Promotion Threshold:** Prevent multi-year directory bloat (`100+` auto-created one-off vendor/concept stubs) via promotion thresholds, suggested merges, or a Core-vs-Auto archive tier so Contexts and LLM prompts stay sharp
-- [ ] **Error Observability & Idle Runtime Cleanup:** Surface degraded connector, notification, and object-link failures explicitly instead of silently swallowing broad `except Exception` blocks; add adaptive backoff to idle `GET /api/queue/activity` polling to protect the DB pool (`max_size=10`); clean up per-PDF `RapidOCR is missing` log warnings
+- [ ] **Entity Ontology Hygiene & Promotion Threshold:** Added noisy boilerplate stub filtering (`is_noisy_stub_entity()` on `:dev`); remaining: promotion thresholds, suggested merges, or a Core-vs-Auto archive tier so Contexts and LLM prompts stay sharp over years of growth
+- [ ] **Error Observability & Idle Runtime Cleanup:** Added progressive idle backoff + tab-visibility pause on `GET /api/queue/activity` polling (`:dev`); remaining: surface degraded connector, notification, and object-link failures explicitly instead of silently swallowing broad `except Exception` blocks, and clean up per-PDF `RapidOCR is missing` log warnings
 
 ### Frontend Consolidation & Automated UI Confidence
-- [ ] **Retire Duplicate Legacy Vault Routes:** Consolidate overlapping standalone pages (`/directory`, `/timeline`, `/library`) into shared components or redirects into `/vault?tab=...` to eliminate ~2,900 lines of duplicated UI state and feature drift; decompose large views (`kitchen/+page.svelte`, `OmniComposer.svelte`, `client.ts`)
-- [ ] **Lightweight Frontend Unit Test Suite (`Vitest`):** Add fast Vitest coverage in CI alongside `svelte-check` for security- and UX-critical helpers (`markdown.ts` DOMPurify URI/link handling, API parsers, capture state transitions)
+- [ ] **Retire Duplicate Legacy Vault Routes & Decompose Large Views:** Retired duplicate `/timeline` and `/library` pages into `/vault?tab=...` redirects (`:dev`, keeping `/directory` for entity CRUD/merge); remaining: decompose large views (`kitchen/+page.svelte`, `OmniComposer.svelte`, `client.ts`)
+- [x] **Lightweight Frontend Unit Test Suite (`Vitest`):** Added Vitest + jsdom (`npm run test`) in CI alongside `svelte-check` covering DOMPurify URI/link sanitization, inline math normalization, Vault lens matching, redirects, adaptive polling, and circle helpers *(live on `:dev`)*
 
 ---
 
