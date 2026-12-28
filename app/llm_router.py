@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
@@ -19,6 +20,7 @@ import httpx
 from openai import OpenAI
 
 from app.config import get_settings
+from app.observability import extract_usage_tokens, record_llm_call
 from app.services.app_settings import (
     clear_settings_cache,
     get_app_setting,
@@ -386,6 +388,98 @@ def get_public_ai_config() -> dict[str, Any]:
     }
 
 
+_CLIENT_POOL_LOCK = threading.Lock()
+_OPENAI_CLIENT_POOL: dict[tuple[str, str, float, int], OpenAI] = {}
+
+
+def get_openai_client(
+    base_url: str,
+    api_key: str,
+    *,
+    timeout: float = 90.0,
+    max_retries: int = 2,
+) -> OpenAI:
+    """Return a thread-safe pooled OpenAI-compatible SDK client (reuses HTTP keep-alive connections)."""
+    key = (base_url.strip(), api_key or "ollama", float(timeout), int(max_retries))
+    with _CLIENT_POOL_LOCK:
+        client = _OPENAI_CLIENT_POOL.get(key)
+        if client is None:
+            if len(_OPENAI_CLIENT_POOL) >= 8:
+                _OPENAI_CLIENT_POOL.clear()
+            client = OpenAI(
+                base_url=key[0],
+                api_key=key[1],
+                timeout=key[2],
+                max_retries=key[3],
+            )
+            _OPENAI_CLIENT_POOL[key] = client
+        return client
+
+
+def clear_openai_client_cache() -> None:
+    with _CLIENT_POOL_LOCK:
+        _OPENAI_CLIENT_POOL.clear()
+
+
+def execute_openai_completion(
+    client: OpenAI,
+    *,
+    operation: str,
+    token_map: PIITokenMap | None = None,
+    redactor: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Unified OpenAI-compatible completion transport with Stage 1 PII Shield, JSON-safe rehydration & metrics."""
+    start = time.perf_counter()
+    call_kwargs = dict(kwargs)
+    base_url = str(getattr(client, "base_url", "") or "")
+    active_tmap = token_map
+    redact_fn = redactor or redact_openai_messages
+    if "messages" in call_kwargs:
+        safe_messages, active_tmap = redact_fn(
+            call_kwargs["messages"],
+            base_url=base_url,
+            token_map=token_map,
+            inject_system_note=True,
+        )
+        call_kwargs["messages"] = safe_messages
+    try:
+        completion = client.chat.completions.create(**call_kwargs)
+        if active_tmap is not None and active_tmap.has_tokens:
+            resp_fmt = call_kwargs.get("response_format")
+            is_json_fmt = isinstance(resp_fmt, dict) and str(resp_fmt.get("type") or "").startswith("json")
+            for choice in getattr(completion, "choices", None) or []:
+                msg = getattr(choice, "message", None)
+                if msg is not None and isinstance(getattr(msg, "content", None), str):
+                    msg.content = (
+                        rehydrate_json_text(msg.content, active_tmap)
+                        if is_json_fmt
+                        else active_tmap.rehydrate(msg.content)
+                    )
+        elapsed = time.perf_counter() - start
+        in_tok, out_tok, reason_tok = extract_usage_tokens(getattr(completion, "usage", None))
+        model_used = getattr(completion, "model", None) or kwargs.get("model") or "unknown"
+        record_llm_call(
+            model=str(model_used),
+            operation=operation,
+            status="ok",
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            reasoning_tokens=reason_tok,
+            duration_seconds=elapsed,
+        )
+        return completion
+    except Exception:
+        elapsed = time.perf_counter() - start
+        record_llm_call(
+            model=str(kwargs.get("model") or "unknown"),
+            operation=operation,
+            status="error",
+            duration_seconds=elapsed,
+        )
+        raise
+
+
 class LLMRouter:
     """High-level capability-aware router for structured JSON, vision & web-grounded calls."""
 
@@ -477,24 +571,40 @@ class LLMRouter:
             )
 
         if cfg.capabilities.api_format == "anthropic":
+            start = time.perf_counter()
             tmap = PIITokenMap()
             safe_sys, _ = redact_text_for_policy(system_prompt, base_url=cfg.base_url, token_map=tmap)
             safe_user, _ = redact_text_for_policy(user_prompt, base_url=cfg.base_url, token_map=tmap)
             if tmap.has_tokens:
                 safe_sys = f"{safe_sys}\n\n{PII_PLACEHOLDER_SYSTEM_NOTE}"
-            raw = self._call_anthropic_messages(
-                cfg=cfg,
-                model=model,
-                system_prompt=safe_sys,
-                user_prompt=safe_user,
-                images=images,
-                temperature=temperature,
-            )
+            try:
+                raw = self._call_anthropic_messages(
+                    cfg=cfg,
+                    model=model,
+                    system_prompt=safe_sys,
+                    user_prompt=safe_user,
+                    images=images,
+                    temperature=temperature,
+                )
+                record_llm_call(
+                    model=model,
+                    operation=f"router_{effective_task}",
+                    status="ok",
+                    duration_seconds=time.perf_counter() - start,
+                )
+            except Exception:
+                record_llm_call(
+                    model=model,
+                    operation=f"router_{effective_task}",
+                    status="error",
+                    duration_seconds=time.perf_counter() - start,
+                )
+                raise
             if tmap.has_tokens:
                 raw = rehydrate_json_text(raw, tmap)
             return _parse_json_object(raw)
 
-        client = OpenAI(base_url=cfg.base_url, api_key=cfg.api_key or "ollama", timeout=60.0)
+        client = get_openai_client(cfg.base_url, cfg.api_key or "ollama", timeout=60.0)
         if images:
             img_parts = [
                 {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
@@ -504,25 +614,26 @@ class LLMRouter:
         else:
             user_content = user_prompt
 
-        safe_messages, tmap = redact_openai_messages(
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-            base_url=cfg.base_url,
-            inject_system_note=True,
-        )
+        tmap = PIITokenMap()
         kwargs: dict[str, Any] = {
             "model": model,
             "temperature": temperature,
-            "messages": safe_messages,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
         }
         if cfg.capabilities.supports_json_mode:
             kwargs["response_format"] = {"type": "json_object"}
 
-        resp = client.chat.completions.create(**kwargs)  # type: ignore[arg-type]
+        resp = execute_openai_completion(
+            client,
+            operation=f"router_{effective_task}",
+            token_map=tmap,
+            **kwargs,
+        )
         raw = (resp.choices[0].message.content or "{}").strip()
-        if tmap.has_tokens:
+        if tmap.has_tokens and not cfg.capabilities.supports_json_mode:
             raw = rehydrate_json_text(raw, tmap)
         return _parse_json_object(raw)
 
@@ -621,7 +732,7 @@ class LLMRouter:
                     max_tokens=16,
                 )
             else:
-                client = OpenAI(base_url=cfg.base_url, api_key=cfg.api_key or "ollama", timeout=15.0)
+                client = get_openai_client(cfg.base_url, cfg.api_key or "ollama", timeout=15.0)
                 resp = client.chat.completions.create(
                     model=cfg.model,
                     max_tokens=16,

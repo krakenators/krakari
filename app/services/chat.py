@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import threading
 from collections.abc import Callable, Iterator
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -446,15 +447,22 @@ def _build_tool_executor(
         )
     )
 
+    state_lock = threading.Lock()
+
     def _record_source(doc_key: str, entry: dict[str, Any]) -> None:
-        prev = collected_sources.get(doc_key)
-        if not prev:
-            collected_sources[doc_key] = entry
-            return
-        merged = {**prev, **{k: v for k, v in entry.items() if v is not None}}
-        merged["_opened"] = bool(prev.get("_opened") or entry.get("_opened"))
-        merged["_score"] = max(float(prev.get("_score", 0.0)), float(entry.get("_score", 0.0)))
-        collected_sources[doc_key] = merged
+        with state_lock:
+            prev = collected_sources.get(doc_key)
+            if not prev:
+                collected_sources[doc_key] = entry
+                return
+            merged = {**prev, **{k: v for k, v in entry.items() if v is not None}}
+            merged["_opened"] = bool(prev.get("_opened") or entry.get("_opened"))
+            merged["_score"] = max(float(prev.get("_score", 0.0)), float(entry.get("_score", 0.0)))
+            collected_sources[doc_key] = merged
+
+    def _record_engine(tool_name: str, tool_args: dict[str, Any], tool_result: Any, *, is_mcp: bool = False) -> None:
+        with state_lock:
+            engine.record_result(tool_name, tool_args, tool_result, is_mcp=is_mcp)
 
     def _run_tool(name: str, args: dict[str, Any]) -> Any:
         if name == "query_events":
@@ -485,7 +493,7 @@ def _build_tool_executor(
                             "_score": sim * 3.0,
                         },
                     )
-            engine.record_result(name, args, results)
+            _record_engine(name, args, results)
             return results
 
         if name == "hybrid_search":
@@ -515,11 +523,17 @@ def _build_tool_executor(
                         "_score": sim * 3.0 + kw_bonus,
                     },
                 )
-            engine.record_result(name, args, results)
+            _record_engine(name, args, results)
             return results
 
         if name == "get_document":
-            doc = get_document_by_id(args["document_id"], current_user=current_user, user_circles=user_circles)
+            doc_id_arg = str(args.get("document_id") or "").strip()
+            if not doc_id_arg:
+                return {
+                    "error": "document_id is required",
+                    "hint": "Call hybrid_search or query_events first to obtain a valid document_id.",
+                }
+            doc = get_document_by_id(doc_id_arg, current_user=current_user, user_circles=user_circles)
             if doc:
                 doc_key = str(doc["id"])
                 s3_key = doc.get("s3_key")
@@ -536,8 +550,11 @@ def _build_tool_executor(
                         "_score": 5.0,
                     },
                 )
-            result = doc or {"error": "Document not found"}
-            engine.record_result(name, args, result)
+            result = doc or {
+                "error": f"Document '{doc_id_arg}' not found or not accessible.",
+                "hint": "Call hybrid_search or query_events to find valid document_id values visible to this user.",
+            }
+            _record_engine(name, args, result)
             return result
 
         if name == "lookup_entity":
@@ -546,7 +563,7 @@ def _build_tool_executor(
                 entity_type=args.get("entity_type"),
                 limit=int(args.get("limit", 10)),
             )
-            engine.record_result(name, args, result)
+            _record_engine(name, args, result)
             return result
 
         if allow_capture and name == "save_note":
@@ -695,13 +712,13 @@ def _build_tool_executor(
                 limit=int(args.get("limit", 25)),
             )
             result = {"tasks": rows}
-            engine.record_result(name, args, result)
+            _record_engine(name, args, result)
             return result
 
         if allow_capture and name == "update_task":
             tid = (args.get("task_id") or "").strip()
             if not tid:
-                return {"error": "task_id is required"}
+                return {"error": "task_id is required", "hint": "Call list_tasks first to get exact task IDs."}
             decision = engine.evaluate_before(name, args, default_visibility=default_visibility)
             if not decision.allowed:
                 return decision.to_error_payload()
@@ -717,7 +734,20 @@ def _build_tool_executor(
                 user_circles=user_circles,
             )
             if not upd:
-                return {"error": f"Task {tid} not found"}
+                active = list_tasks(
+                    current_user=current_user,
+                    user_circles=user_circles,
+                    status="active",
+                    limit=6,
+                )
+                return {
+                    "error": f"Task '{tid}' not found",
+                    "hint": "Retry update_task with an exact id from available_tasks or call list_tasks.",
+                    "available_tasks": [
+                        {"id": str(t["id"]), "title": t.get("title"), "status": t.get("status")}
+                        for t in (active or [])
+                    ],
+                }
             serialized = json.loads(json.dumps(upd, default=str))
             if collected_tasks is not None:
                 collected_tasks.append(serialized)
@@ -737,7 +767,7 @@ def _build_tool_executor(
                 include_checked=bool(args.get("include_checked", False)),
             )
             result = {"list": lst["name"], "items": items or []}
-            engine.record_result(name, args, result)
+            _record_engine(name, args, result)
             return result
 
         if allow_capture and name == "add_list_items":
@@ -781,7 +811,7 @@ def _build_tool_executor(
                 limit=50,
             )
             result = {"pantry_items": rows}
-            engine.record_result(name, args, result)
+            _record_engine(name, args, result)
             return result
 
         if allow_capture and name == "update_pantry":
@@ -833,7 +863,10 @@ def _build_tool_executor(
             except ValueError as exc:
                 return {"error": str(exc)}
             if not updated:
-                return {"error": f"Recipe {doc_id} not found"}
+                return {
+                    "error": f"Recipe '{doc_id}' not found",
+                    "hint": "Call search_recipes first to find the exact recipe document_id.",
+                }
             return {
                 "updated": True,
                 "document_id": str(updated["id"]),
@@ -866,7 +899,7 @@ def _build_tool_executor(
                         "_score": sim * 3.0,
                     },
                 )
-            engine.record_result(name, args, results)
+            _record_engine(name, args, results)
             return results
 
         if mcp_tool_map and name in mcp_tool_map:
@@ -936,7 +969,7 @@ def _build_tool_executor(
                     current_user=current_user,
                     user_circles=user_circles,
                 )
-            engine.record_result(name, args, mcp_result, is_mcp=True)
+            _record_engine(name, args, mcp_result, is_mcp=True)
             return mcp_result
 
         if tool_registry.get(name) is not None:
@@ -960,7 +993,10 @@ def _build_tool_executor(
                     },
                 )
 
-        return {"error": f"Unknown tool: {name}"}
+        return {
+            "error": f"Unknown tool: {name}",
+            "hint": "Use one of the declared tool names available in this turn.",
+        }
 
     return _run_tool
 
