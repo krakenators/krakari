@@ -407,7 +407,12 @@ def _finalize_document_content(
     # Privacy & domain guardrail: never mutate shared Household Directory from
     # private/restricted circle docs or non-household domains (e.g. kitchen recipes)
     derived_entities = (
-        upsert_derived_entities(extracted.discovered_entities)
+        upsert_derived_entities(
+            extracted.discovered_entities,
+            visibility=resolved_visibility,
+            domain=resolved_domain,
+            owner_user=resolved_owner,
+        )
         if resolved_visibility == "household"
         and resolved_domain == "household"
         and extracted
@@ -683,6 +688,21 @@ def _finalize_document_content(
 
         conn.commit()
 
+    if supersedes_document_id is not None:
+        try:
+            from app.services.object_links import create_link
+
+            create_link(
+                source_type="document",
+                source_id=doc_id,
+                target_type="document",
+                target_id=supersedes_document_id,
+                relation="supersedes",
+                metadata={"auto_linked": True},
+            )
+        except Exception:
+            logger.debug("Could not record supersedes object_link for %s -> %s", doc_id, supersedes_document_id, exc_info=True)
+
     return IngestResponse(
         document_id=doc_id,
         deduplicated=False,
@@ -709,6 +729,168 @@ def _finalize_document_content(
         derived_entities=derived_entities,
         s3_key=s3_key,
     )
+
+
+def _is_supersede_visibility_allowed(old_visibility: str | None, new_visibility: str | None) -> bool:
+    """Prevent a narrower-scope document (e.g. private) from hiding a broader shared document."""
+    old_v = (old_visibility or "household").strip().lower()
+    new_v = (new_visibility or "household").strip().lower()
+    if new_v == old_v:
+        return True
+    if new_v == "household":
+        return True
+    if old_v == "private" and new_v != "private":
+        return True
+    return False
+
+
+def supersede_document(
+    new_document_id: UUID | str,
+    old_document_id: UUID | str,
+    *,
+    current_user: str | None = None,
+    user_circles: list[str] | None = None,
+    force: bool = False,
+) -> dict[str, Any] | None:
+    """Mark `new_document_id` as superseding `old_document_id` (excludes old record from default RAG)."""
+    if str(new_document_id) == str(old_document_id):
+        raise ValueError("A document cannot supersede itself.")
+    allowed_circles = shared_circles_for_sql(user_circles)
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, title, status, visibility, COALESCE(domain, 'household') AS domain,
+                   owner_user, ingested_by, supersedes_document_id
+            FROM documents
+            WHERE id IN (%s::uuid, %s::uuid)
+              AND (
+                  visibility = ANY(%s::text[])
+                  OR (%s::text IS NOT NULL AND lower(COALESCE(owner_user, ingested_by, '')) = lower(%s))
+              )
+            """,
+            (str(new_document_id), str(old_document_id), allowed_circles, current_user, current_user),
+        ).fetchall()
+        by_id = {str(r["id"]): dict(r) for r in rows}
+        if str(new_document_id) not in by_id or str(old_document_id) not in by_id:
+            return None
+
+        new_doc = by_id[str(new_document_id)]
+        old_doc = by_id[str(old_document_id)]
+
+        if new_doc.get("domain") != old_doc.get("domain"):
+            raise ValueError("Documents in different domains cannot supersede each other.")
+        if not _is_supersede_visibility_allowed(old_doc.get("visibility"), new_doc.get("visibility")):
+            raise ValueError("A narrower-visibility document cannot supersede a broader shared document.")
+        if str(new_doc.get("status") or "").lower() == "failed":
+            raise ValueError("A failed document cannot supersede an existing document.")
+
+        existing_target = new_doc.get("supersedes_document_id")
+        if existing_target is not None and str(existing_target) != str(old_document_id) and not force:
+            raise ValueError(
+                "This document already supersedes another record; pass force=true or clear the existing link first."
+            )
+
+        # Prevent superseding cycles (e.g. A -> B -> A) that would hide every record in the loop
+        cursor_id = old_doc.get("supersedes_document_id")
+        visited: set[str] = {str(old_document_id)}
+        for _ in range(50):
+            if cursor_id is None:
+                break
+            cur_str = str(cursor_id)
+            if cur_str == str(new_document_id):
+                raise ValueError("Cannot create a superseding cycle between documents.")
+            if cur_str in visited:
+                break
+            visited.add(cur_str)
+            hop = conn.execute(
+                "SELECT supersedes_document_id FROM documents WHERE id = %s::uuid",
+                (cur_str,),
+            ).fetchone()
+            cursor_id = hop["supersedes_document_id"] if hop else None
+
+        conn.execute(
+            """
+            UPDATE documents
+            SET supersedes_document_id = %s::uuid,
+                updated_at = now()
+            WHERE id = %s::uuid
+            """,
+            (str(old_document_id), str(new_document_id)),
+        )
+        conn.commit()
+
+    try:
+        from app.services.object_links import create_link
+
+        create_link(
+            source_type="document",
+            source_id=new_document_id,
+            target_type="document",
+            target_id=old_document_id,
+            relation="supersedes",
+            metadata={"linked_by": current_user},
+        )
+    except Exception:
+        logger.debug("Could not record supersedes object_link", exc_info=True)
+
+    return {
+        "ok": True,
+        "document_id": str(new_document_id),
+        "supersedes_document_id": str(old_document_id),
+        "superseded_title": old_doc.get("title"),
+        "active_now": str(new_doc.get("status") or "").lower() == "processed",
+    }
+
+
+def clear_document_supersede(
+    document_id: UUID | str,
+    *,
+    current_user: str | None = None,
+    user_circles: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Undo a document's supersede link so the previously superseded record immediately reappears."""
+    allowed_circles = shared_circles_for_sql(user_circles)
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT id, supersedes_document_id
+            FROM documents
+            WHERE id = %s::uuid
+              AND (
+                  visibility = ANY(%s::text[])
+                  OR (%s::text IS NOT NULL AND lower(COALESCE(owner_user, ingested_by, '')) = lower(%s))
+              )
+            """,
+            (str(document_id), allowed_circles, current_user, current_user),
+        ).fetchone()
+        if not row:
+            return None
+        prev_target = row["supersedes_document_id"]
+        conn.execute(
+            """
+            UPDATE documents
+            SET supersedes_document_id = NULL,
+                updated_at = now()
+            WHERE id = %s::uuid
+            """,
+            (str(document_id),),
+        )
+        conn.execute(
+            """
+            DELETE FROM object_links
+            WHERE source_type = 'document'
+              AND source_id = %s::uuid
+              AND relation = 'supersedes'
+            """,
+            (str(document_id),),
+        )
+        conn.commit()
+
+    return {
+        "ok": True,
+        "document_id": str(document_id),
+        "cleared_supersedes_document_id": str(prev_target) if prev_target is not None else None,
+    }
 
 
 def refine_document(

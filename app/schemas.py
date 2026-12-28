@@ -53,6 +53,8 @@ class EntityCreate(BaseModel):
     description: str | None = None
     attributes: dict[str, Any] = Field(default_factory=dict)
     is_core: bool = False
+    visibility: VisibilityScope = "household"
+    domain: DocumentDomain = "household"
 
 
 class EntityUpdate(BaseModel):
@@ -62,6 +64,8 @@ class EntityUpdate(BaseModel):
     description: str | None = None
     attributes: dict[str, Any] | None = None
     is_core: bool | None = None
+    visibility: VisibilityScope | None = None
+    domain: DocumentDomain | None = None
 
 
 class EntityMergeRequest(BaseModel):
@@ -76,6 +80,9 @@ class EntityOut(BaseModel):
     description: str | None = None
     attributes: dict[str, Any] = Field(default_factory=dict)
     is_core: bool = False
+    visibility: VisibilityScope = "household"
+    domain: DocumentDomain = "household"
+    owner_user: str | None = None
     created_at: datetime
     updated_at: datetime
 
