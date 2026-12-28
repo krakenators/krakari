@@ -6,9 +6,11 @@ from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import pytest
+
 from app.schemas import DiscoveredEntity
 from app.services.entities import get_entity_by_id, is_noisy_stub_entity, list_entities, upsert_derived_entities
-from app.services.ingest import supersede_document
+from app.services.ingest import clear_document_supersede, supersede_document
 from app.services.search import apply_first_person_boost, has_first_person_intent, hybrid_search, query_events
 
 
@@ -114,6 +116,8 @@ def test_hybrid_search_and_query_events_exclude_superseded_by_default():
     assert len(captured_queries) == 2
     for sql_text, _ in captured_queries:
         assert "sup.supersedes_document_id = d.id" in sql_text
+        assert "sup.visibility = ANY" in sql_text
+        assert "COALESCE(sup.domain, 'household') = COALESCE(d.domain, 'household')" in sql_text
 
 
 def test_supersede_document_updates_column_and_creates_object_link():
@@ -130,8 +134,26 @@ def test_supersede_document_updates_column_and_creates_object_link():
             cur = MagicMock()
             if "SELECT id, title" in sql:
                 cur.fetchall.return_value = [
-                    {"id": old_id, "title": "Flight Itinerary v1", "visibility": "household", "domain": "household", "owner_user": "Alex", "ingested_by": "Alex"},
-                    {"id": new_id, "title": "Flight Itinerary v2 (Rescheduled)", "visibility": "household", "domain": "household", "owner_user": "Alex", "ingested_by": "Alex"},
+                    {
+                        "id": old_id,
+                        "title": "Flight Itinerary v1",
+                        "status": "processed",
+                        "visibility": "household",
+                        "domain": "household",
+                        "owner_user": "Alex",
+                        "ingested_by": "Alex",
+                        "supersedes_document_id": None,
+                    },
+                    {
+                        "id": new_id,
+                        "title": "Flight Itinerary v2 (Rescheduled)",
+                        "status": "processed",
+                        "visibility": "household",
+                        "domain": "household",
+                        "owner_user": "Alex",
+                        "ingested_by": "Alex",
+                        "supersedes_document_id": None,
+                    },
                 ]
             return cur
 
@@ -146,10 +168,110 @@ def test_supersede_document_updates_column_and_creates_object_link():
 
     assert res is not None
     assert res["ok"] is True
+    assert res["active_now"] is True
     assert res["supersedes_document_id"] == str(old_id)
     assert any("SET supersedes_document_id" in s for s in executed)
     assert mock_link.called
     assert mock_link.call_args.kwargs["relation"] == "supersedes"
+
+
+def test_supersede_document_blocks_private_over_household_cross_domain_failed_and_cycles():
+    old_id = uuid4()
+    new_id = uuid4()
+
+    def _run_case(old_overrides: dict, new_overrides: dict, hops: dict | None = None, **kwargs):
+        base_old = {
+            "id": old_id,
+            "title": "Old Doc",
+            "status": "processed",
+            "visibility": "household",
+            "domain": "household",
+            "owner_user": "Alex",
+            "ingested_by": "Alex",
+            "supersedes_document_id": None,
+            **old_overrides,
+        }
+        base_new = {
+            "id": new_id,
+            "title": "New Doc",
+            "status": "processed",
+            "visibility": "household",
+            "domain": "household",
+            "owner_user": "Alex",
+            "ingested_by": "Alex",
+            "supersedes_document_id": None,
+            **new_overrides,
+        }
+
+        @contextmanager
+        def fake_conn():
+            conn = MagicMock()
+
+            def _exec(sql, params=None):
+                cur = MagicMock()
+                if "SELECT id, title" in sql:
+                    cur.fetchall.return_value = [base_old, base_new]
+                elif "SELECT supersedes_document_id FROM documents" in sql:
+                    nxt = (hops or {}).get(params[0])
+                    cur.fetchone.return_value = {"supersedes_document_id": nxt}
+                return cur
+
+            conn.execute.side_effect = _exec
+            yield conn
+
+        with patch("app.services.ingest.get_conn", fake_conn):
+            return supersede_document(new_id, old_id, current_user="Alex", user_circles=["household"], **kwargs)
+
+    # 1. Private doc cannot hide a shared household doc
+    with pytest.raises(ValueError, match="narrower-visibility"):
+        _run_case({"visibility": "household"}, {"visibility": "private"})
+
+    # 2. Cross-domain superseding is blocked
+    with pytest.raises(ValueError, match="different domains"):
+        _run_case({"domain": "household"}, {"domain": "kitchen"})
+
+    # 3. Failed doc cannot supersede a valid doc
+    with pytest.raises(ValueError, match="failed document"):
+        _run_case({}, {"status": "failed"})
+
+    # 4. Already-linked doc won't silently overwrite its target unless force=True
+    with pytest.raises(ValueError, match="already supersedes"):
+        _run_case({}, {"supersedes_document_id": uuid4()})
+
+    # 5. Cycle detection blocks A -> B -> A loop
+    with pytest.raises(ValueError, match="cycle"):
+        _run_case({"supersedes_document_id": new_id}, {})
+
+
+def test_clear_document_supersede_restores_superseded_document():
+    doc_id = uuid4()
+    prev_old_id = uuid4()
+    executed: list[str] = []
+
+    @contextmanager
+    def fake_conn():
+        conn = MagicMock()
+
+        def _exec(sql, params=None):
+            executed.append(sql)
+            cur = MagicMock()
+            if "SELECT id, supersedes_document_id" in sql:
+                cur.fetchone.return_value = {"id": doc_id, "supersedes_document_id": prev_old_id}
+            return cur
+
+        conn.execute.side_effect = _exec
+        yield conn
+
+    with patch("app.services.ingest.get_conn", fake_conn):
+        res = clear_document_supersede(doc_id, current_user="Alex", user_circles=["household"])
+
+    assert res == {
+        "ok": True,
+        "document_id": str(doc_id),
+        "cleared_supersedes_document_id": str(prev_old_id),
+    }
+    assert any("SET supersedes_document_id = NULL" in s for s in executed)
+    assert any("DELETE FROM object_links" in s for s in executed)
 
 
 def test_first_person_relevance_boost_prioritizes_current_users_records():

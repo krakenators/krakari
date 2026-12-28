@@ -169,7 +169,13 @@ def query_events(
                       OR d.id IS NULL
                       OR NOT EXISTS (
                           SELECT 1 FROM documents sup
-                          WHERE sup.supersedes_document_id = d.id AND sup.status = 'processed'
+                          WHERE sup.supersedes_document_id = d.id
+                            AND sup.status = 'processed'
+                            AND COALESCE(sup.domain, 'household') = COALESCE(d.domain, 'household')
+                            AND (
+                                sup.visibility = ANY(%s::text[])
+                                OR (%s::text IS NOT NULL AND lower(COALESCE(sup.owner_user, sup.ingested_by, '')) = lower(%s))
+                            )
                       )
                   )
                   AND (
@@ -197,6 +203,9 @@ def query_events(
                     domain_filter,
                     domain_filter,
                     include_superseded,
+                    allowed_circles,
+                    current_user,
+                    current_user,
                     canonical_filter,
                     canonical_filter,
                     canonical_filter,
@@ -251,7 +260,13 @@ def query_events(
                       OR d.id IS NULL
                       OR NOT EXISTS (
                           SELECT 1 FROM documents sup
-                          WHERE sup.supersedes_document_id = d.id AND sup.status = 'processed'
+                          WHERE sup.supersedes_document_id = d.id
+                            AND sup.status = 'processed'
+                            AND COALESCE(sup.domain, 'household') = COALESCE(d.domain, 'household')
+                            AND (
+                                sup.visibility = ANY(%s::text[])
+                                OR (%s::text IS NOT NULL AND lower(COALESCE(sup.owner_user, sup.ingested_by, '')) = lower(%s))
+                            )
                       )
                   )
                   AND (
@@ -279,6 +294,9 @@ def query_events(
                     domain_filter,
                     domain_filter,
                     include_superseded,
+                    allowed_circles,
+                    current_user,
+                    current_user,
                     canonical_filter,
                     canonical_filter,
                     canonical_filter,
@@ -365,7 +383,13 @@ def hybrid_search(
                       %s::boolean
                       OR NOT EXISTS (
                           SELECT 1 FROM documents sup
-                          WHERE sup.supersedes_document_id = d.id AND sup.status = 'processed'
+                          WHERE sup.supersedes_document_id = d.id
+                            AND sup.status = 'processed'
+                            AND COALESCE(sup.domain, 'household') = COALESCE(d.domain, 'household')
+                            AND (
+                                sup.visibility = ANY(%s::text[])
+                                OR (%s::text IS NOT NULL AND lower(COALESCE(sup.owner_user, sup.ingested_by, '')) = lower(%s))
+                            )
                       )
                   )
                   AND (
@@ -388,6 +412,9 @@ def hybrid_search(
                     domain_filter,
                     domain_filter,
                     include_superseded,
+                    allowed_circles,
+                    current_user,
+                    current_user,
                     canonical_filter,
                     canonical_filter,
                     canonical_filter,
@@ -428,7 +455,13 @@ def hybrid_search(
                       %s::boolean
                       OR NOT EXISTS (
                           SELECT 1 FROM documents sup
-                          WHERE sup.supersedes_document_id = d.id AND sup.status = 'processed'
+                          WHERE sup.supersedes_document_id = d.id
+                            AND sup.status = 'processed'
+                            AND COALESCE(sup.domain, 'household') = COALESCE(d.domain, 'household')
+                            AND (
+                                sup.visibility = ANY(%s::text[])
+                                OR (%s::text IS NOT NULL AND lower(COALESCE(sup.owner_user, sup.ingested_by, '')) = lower(%s))
+                            )
                       )
                   )
                   AND (
@@ -460,7 +493,13 @@ def hybrid_search(
                       %s::boolean
                       OR NOT EXISTS (
                           SELECT 1 FROM documents sup
-                          WHERE sup.supersedes_document_id = d.id AND sup.status = 'processed'
+                          WHERE sup.supersedes_document_id = d.id
+                            AND sup.status = 'processed'
+                            AND COALESCE(sup.domain, 'household') = COALESCE(d.domain, 'household')
+                            AND (
+                                sup.visibility = ANY(%s::text[])
+                                OR (%s::text IS NOT NULL AND lower(COALESCE(sup.owner_user, sup.ingested_by, '')) = lower(%s))
+                            )
                       )
                   )
                   AND (
@@ -522,6 +561,9 @@ def hybrid_search(
                 domain_filter,
                 domain_filter,
                 include_superseded,
+                allowed_circles,
+                current_user,
+                current_user,
                 canonical_filter,
                 canonical_filter,
                 canonical_filter,
@@ -540,6 +582,9 @@ def hybrid_search(
                 domain_filter,
                 domain_filter,
                 include_superseded,
+                allowed_circles,
+                current_user,
+                current_user,
                 canonical_filter,
                 canonical_filter,
                 canonical_filter,
@@ -630,16 +675,28 @@ def get_document_by_id(
         ).fetchall()
         doc["events"] = [dict(e) for e in events]
 
+        sup_circles = scope.shared_circles_for_domain(doc.get("domain"))
         sup_row = conn.execute(
             """
             SELECT id, title, ingested_at
             FROM documents
             WHERE supersedes_document_id = %s::uuid
               AND status = 'processed'
+              AND COALESCE(domain, 'household') = %s
+              AND (
+                  visibility = ANY(%s::text[])
+                  OR (%s::text IS NOT NULL AND lower(COALESCE(owner_user, ingested_by, '')) = lower(%s))
+              )
             ORDER BY ingested_at DESC
             LIMIT 1
             """,
-            (str(document_id),),
+            (
+                str(document_id),
+                doc.get("domain") or "household",
+                sup_circles,
+                current_user,
+                current_user,
+            ),
         ).fetchone()
         doc["superseded_by"] = (
             {"document_id": str(sup_row["id"]), "title": sup_row["title"], "ingested_at": sup_row["ingested_at"]}

@@ -32,6 +32,7 @@ from app.schemas import DocumentRefineRequest, DocumentUpdate, IngestResponse, N
 from app.services.entities import resolve_entity_name
 from app.services.household import normalize_circle, normalize_domain
 from app.services.ingest import (
+    clear_document_supersede,
     derive_entities_for_document,
     get_queue_activity,
     get_queue_status,
@@ -176,7 +177,17 @@ def get_documents(
                    progress_stage, progress_detail, visibility,
                    COALESCE(domain, 'household') AS domain,
                    owner_user, external_source, external_id, external_url,
-                   parent_document_id, supersedes_document_id
+                   parent_document_id, supersedes_document_id,
+                   EXISTS (
+                       SELECT 1 FROM documents sup
+                       WHERE sup.supersedes_document_id = documents.id
+                         AND sup.status = 'processed'
+                         AND COALESCE(sup.domain, 'household') = COALESCE(documents.domain, 'household')
+                         AND (
+                             sup.visibility = ANY(%s::text[])
+                             OR lower(COALESCE(sup.owner_user, sup.ingested_by, '')) = lower(%s)
+                         )
+                   ) AS is_superseded
             FROM documents
             WHERE (
                   visibility = ANY(%s::text[])
@@ -187,7 +198,13 @@ def get_documents(
                   %s::boolean
                   OR NOT EXISTS (
                       SELECT 1 FROM documents sup
-                      WHERE sup.supersedes_document_id = documents.id AND sup.status = 'processed'
+                      WHERE sup.supersedes_document_id = documents.id
+                        AND sup.status = 'processed'
+                        AND COALESCE(sup.domain, 'household') = COALESCE(documents.domain, 'household')
+                        AND (
+                            sup.visibility = ANY(%s::text[])
+                            OR lower(COALESCE(sup.owner_user, sup.ingested_by, '')) = lower(%s)
+                        )
                   )
               )
               AND (%s::text IS NULL OR visibility = %s)
@@ -209,9 +226,13 @@ def get_documents(
             (
                 allowed_circles,
                 user.username,
+                allowed_circles,
+                user.username,
                 domain_filter,
                 domain_filter,
                 include_superseded,
+                allowed_circles,
+                user.username,
                 vis_filter,
                 vis_filter,
                 category,
@@ -269,9 +290,25 @@ def api_supersede_document(
             old_uuid,
             current_user=user.username,
             user_circles=user.circles,
+            force=bool(payload.get("force", False)),
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not res:
+        raise HTTPException(status_code=404, detail="Document not found or not accessible")
+    return res
+
+
+@api_router.delete("/documents/{document_id}/supersede")
+def api_clear_document_supersede(
+    document_id: UUID,
+    user: UserContext = Depends(get_user_context),
+) -> dict[str, Any]:
+    res = clear_document_supersede(
+        document_id,
+        current_user=user.username,
+        user_circles=user.circles,
+    )
     if not res:
         raise HTTPException(status_code=404, detail="Document not found or not accessible")
     return res
