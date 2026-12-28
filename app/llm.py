@@ -4,11 +4,10 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
-
-from openai import OpenAI
 
 from app.config import get_settings
 from app.observability import extract_usage_tokens, record_llm_call
@@ -17,7 +16,6 @@ from app.services.pii_shield import (
     PIITokenMap,
     StreamingPIIDetokenizer,
     redact_openai_messages,
-    rehydrate_json_text,
     rehydrate_value,
 )
 
@@ -642,10 +640,159 @@ def _build_tuning_block(tuning: dict[str, Any] | None) -> str:
 _LLM_LOCK = threading.Lock()
 _LLM_SINGLETON: tuple[tuple[str, str, str], "LLMClient"] | None = None
 
+# Built-in read-only tools safe for concurrent execution within a single model turn (Phase H1).
+# Any batch containing a mutating or unknown tool runs strictly sequentially to keep Phase S4
+# AgentPolicyEngine taint propagation deterministic.
+READ_ONLY_TOOLS: frozenset[str] = frozenset(
+    {
+        "query_events",
+        "hybrid_search",
+        "get_document",
+        "lookup_entity",
+        "list_tasks",
+        "get_list",
+        "query_pantry",
+        "search_recipes",
+        "search_kitchen_deals",
+    }
+)
+
+_READ_ONLY_MCP_PREFIXES: tuple[str, ...] = (
+    "get_",
+    "list_",
+    "search_",
+    "read_",
+    "query_",
+    "lookup_",
+    "fetch_",
+    "find_",
+)
+
+_MAX_TOOL_RESULT_CHARS = 12_000
+
+
+def _is_read_only_tool(fn_name: str) -> bool:
+    if fn_name in READ_ONLY_TOOLS:
+        return True
+    if "__" in fn_name:
+        raw_name = fn_name.rsplit("__", 1)[-1].lower()
+        return raw_name.startswith(_READ_ONLY_MCP_PREFIXES)
+    return False
+
+
+def _sort_tools_deterministically(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return deduplicated tool schemas in deterministic sorted order for provider KV prompt caching."""
+    by_name: dict[str, dict[str, Any]] = {}
+    unnamed: list[dict[str, Any]] = []
+    for tool in tools:
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        name = str(fn.get("name") or "").strip() if isinstance(fn, dict) else ""
+        if name:
+            by_name[name] = tool
+        else:
+            unnamed.append(tool)
+    return [by_name[k] for k in sorted(by_name.keys())] + unnamed
+
+
+def _build_chat_system_prompt(
+    *,
+    allow_capture: bool,
+    people_roster: list[dict[str, Any]],
+    ref_date: str,
+    current_user: str | None,
+    tuning: dict[str, Any] | None,
+    extra_system_prompt: str,
+) -> str:
+    """Build a prompt-cache-friendly system prompt: static instructions FIRST, dynamic context LAST."""
+    static_parts: list[str] = [ASK_SYSTEM_PROMPT]
+    if allow_capture:
+        static_parts.append(CONVERSATIONAL_CAPTURE_PROMPT)
+
+    sorted_roster = sorted(
+        people_roster,
+        key=lambda p: (str(p.get("entity_type") or ""), str(p.get("canonical_name") or "").lower()),
+    )
+    roster_parts = [
+        f"{p['canonical_name']} ({p['entity_type']})" if p.get("entity_type") else p["canonical_name"]
+        for p in sorted_roster
+    ]
+    roster_names = ", ".join(roster_parts) or "(none registered yet)"
+    dynamic_lines = [f"Today's date: {ref_date}"]
+    if current_user:
+        dynamic_lines.append(f"Current user asking: {current_user}")
+    dynamic_lines.append(f"Core household directory: {roster_names}")
+
+    tail = "\n".join(dynamic_lines)
+    tuning_block = _build_tuning_block(tuning)
+    extra_block = f"\n\n{extra_system_prompt.strip()}" if extra_system_prompt.strip() else ""
+    return "\n".join(static_parts) + "\n\n" + tail + tuning_block + extra_block
+
+
+def _compact_tool_payload(result: Any, *, max_chars: int = _MAX_TOOL_RESULT_CHARS) -> str:
+    """Serialize a tool result and bound oversized payloads cleanly to avoid context bloat."""
+    raw = json.dumps(result, default=str)
+    if len(raw) <= max_chars:
+        return raw
+    if isinstance(result, list) and len(result) > 1:
+        trimmed: list[Any] = []
+        running = 2
+        for item in result:
+            encoded = json.dumps(item, default=str)
+            if running + len(encoded) + 120 > max_chars and trimmed:
+                break
+            trimmed.append(item)
+            running += len(encoded) + 2
+        return json.dumps(
+            {
+                "items": trimmed,
+                "truncated": True,
+                "shown_count": len(trimmed),
+                "total_count": len(result),
+                "hint": "Output was compacted; narrow your query or call get_document on a specific document_id.",
+            },
+            default=str,
+        )
+    return json.dumps(
+        {
+            "truncated_preview": raw[: max_chars - 160],
+            "truncated": True,
+            "original_chars": len(raw),
+            "hint": "Tool output exceeded size budget; refine query parameters if more detail is needed.",
+        },
+        default=str,
+    )
+
+
+def _execute_tool_calls_batch(
+    parsed_calls: list[tuple[str, str, dict[str, Any]]],
+    tool_executor: Callable[[str, dict[str, Any]], Any],
+    turn_token_map: PIITokenMap,
+) -> list[tuple[str, str, dict[str, Any], Any]]:
+    """Execute a turn's tool calls — concurrently when all are read-only, sequentially otherwise."""
+
+    def _run_one(call_id: str, fn_name: str, args: dict[str, Any]) -> tuple[str, str, dict[str, Any], Any]:
+        exec_args = args if "__" in fn_name else rehydrate_value(args, turn_token_map)
+        try:
+            res = tool_executor(fn_name, exec_args)
+        except Exception as exc:
+            logger.warning("Tool %s raised unexpected error: %s", fn_name, exc, exc_info=True)
+            res = {
+                "error": f"Tool '{fn_name}' failed: {str(exc)[:200]}",
+                "hint": "Retry with corrected arguments or answer from other sources.",
+            }
+        return call_id, fn_name, args, res
+
+    if len(parsed_calls) > 1 and all(_is_read_only_tool(fn_name) for _, fn_name, _ in parsed_calls):
+        with ThreadPoolExecutor(max_workers=min(4, len(parsed_calls))) as pool:
+            futures = [pool.submit(_run_one, cid, fn, a) for cid, fn, a in parsed_calls]
+            return [f.result() for f in futures]
+
+    return [_run_one(cid, fn, a) for cid, fn, a in parsed_calls]
+
 
 class LLMClient:
     def __init__(self) -> None:
-        from app.llm_router import PROVIDER_PRESETS, get_effective_ai_config
+        from app.llm_router import PROVIDER_PRESETS, get_effective_ai_config, get_openai_client
 
         cfg = get_effective_ai_config()
         preset = PROVIDER_PRESETS.get(cfg.provider, PROVIDER_PRESETS["custom"])
@@ -656,9 +803,9 @@ class LLMClient:
         self.capabilities = cfg.capabilities
         self.enabled = bool(cfg.api_key) or not preset.requires_api_key
         self._client = (
-            OpenAI(
-                base_url=cfg.base_url,
-                api_key=cfg.api_key or "ollama",
+            get_openai_client(
+                cfg.base_url,
+                cfg.api_key or "ollama",
                 timeout=90.0,
                 max_retries=2,
             )
@@ -673,55 +820,16 @@ class LLMClient:
         token_map: PIITokenMap | None = None,
         **kwargs: Any,
     ) -> Any:
+        from app.llm_router import execute_openai_completion
+
         assert self._client is not None
-        start = time.perf_counter()
-        call_kwargs = dict(kwargs)
-        base_url = str(getattr(self._client, "base_url", "") or "")
-        # Fail-closed Stage 1 PII tokenization before any outbound LLM call
-        active_tmap = token_map
-        if "messages" in call_kwargs:
-            safe_messages, active_tmap = redact_openai_messages(
-                call_kwargs["messages"],
-                base_url=base_url,
-                token_map=token_map,
-                inject_system_note=True,
-            )
-            call_kwargs["messages"] = safe_messages
-        try:
-            completion = self._client.chat.completions.create(**call_kwargs)
-            if active_tmap is not None and active_tmap.has_tokens:
-                resp_fmt = call_kwargs.get("response_format")
-                is_json_fmt = isinstance(resp_fmt, dict) and str(resp_fmt.get("type") or "").startswith("json")
-                for choice in getattr(completion, "choices", None) or []:
-                    msg = getattr(choice, "message", None)
-                    if msg is not None and isinstance(getattr(msg, "content", None), str):
-                        msg.content = (
-                            rehydrate_json_text(msg.content, active_tmap)
-                            if is_json_fmt
-                            else active_tmap.rehydrate(msg.content)
-                        )
-            elapsed = time.perf_counter() - start
-            in_tok, out_tok, reason_tok = extract_usage_tokens(getattr(completion, "usage", None))
-            model_used = getattr(completion, "model", None) or kwargs.get("model") or self.model
-            record_llm_call(
-                model=str(model_used),
-                operation=operation,
-                status="ok",
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                reasoning_tokens=reason_tok,
-                duration_seconds=elapsed,
-            )
-            return completion
-        except Exception:
-            elapsed = time.perf_counter() - start
-            record_llm_call(
-                model=str(kwargs.get("model") or self.model),
-                operation=operation,
-                status="error",
-                duration_seconds=elapsed,
-            )
-            raise
+        return execute_openai_completion(
+            self._client,
+            operation=operation,
+            token_map=token_map,
+            redactor=redact_openai_messages,
+            **kwargs,
+        )
 
     def _iter_stream_completion(
         self,
@@ -978,16 +1086,9 @@ class LLMClient:
             )
 
         ref_date = (reference_date or date.today()).isoformat()
-        roster_parts = [
-            f"{p['canonical_name']} ({p['entity_type']})" if p.get("entity_type") else p["canonical_name"]
-            for p in people_roster
-        ]
-        roster_names = ", ".join(roster_parts) or "(none registered yet)"
-        user_line = f"\nCurrent user asking: {current_user}" if current_user else ""
-        tuning_block = _build_tuning_block(tuning)
-        capture_block = f"\n{CONVERSATIONAL_CAPTURE_PROMPT}" if allow_capture else ""
-        extra_prompt_block = f"\n{extra_system_prompt.strip()}" if extra_system_prompt.strip() else ""
-        active_tools = (RAG_TOOLS + CAPTURE_TOOLS if allow_capture else list(RAG_TOOLS)) + list(extra_tools or [])
+        active_tools = _sort_tools_deterministically(
+            (RAG_TOOLS + CAPTURE_TOOLS if allow_capture else list(RAG_TOOLS)) + list(extra_tools or [])
+        )
 
         effective_rounds = max(max_rounds, 5) if allow_capture else max_rounds
         if tuning and (tuning.get("deep_search") or (tuning.get("style") or "").lower() == "deep_search"):
@@ -996,14 +1097,13 @@ class LLMClient:
         messages: list[dict[str, Any]] = [
             {
                 "role": "system",
-                "content": (
-                    f"{ASK_SYSTEM_PROMPT}"
-                    f"{capture_block}"
-                    f"{extra_prompt_block}\n\n"
-                    f"Today's date: {ref_date}"
-                    f"{user_line}\n"
-                    f"Core household directory: {roster_names}"
-                    f"{tuning_block}"
+                "content": _build_chat_system_prompt(
+                    allow_capture=allow_capture,
+                    people_roster=people_roster,
+                    ref_date=ref_date,
+                    current_user=current_user,
+                    tuning=tuning,
+                    extra_system_prompt=extra_system_prompt,
                 ),
             }
         ]
@@ -1037,6 +1137,7 @@ class LLMClient:
 
             messages.append(msg.model_dump(exclude_none=True))
 
+            parsed_batch: list[tuple[str, str, dict[str, Any]]] = []
             for tc in msg.tool_calls:
                 fn_name = tc.function.name
                 try:
@@ -1044,13 +1145,14 @@ class LLMClient:
                 except json.JSONDecodeError:
                     args = {}
                 tool_calls_used.append(f"{fn_name}({json.dumps(args)})")
-                exec_args = args if "__" in fn_name else rehydrate_value(args, turn_token_map)
-                result = tool_executor(fn_name, exec_args)
+                parsed_batch.append((tc.id, fn_name, args))
+
+            for call_id, _fn, _args, result in _execute_tool_calls_batch(parsed_batch, tool_executor, turn_token_map):
                 messages.append(
                     {
                         "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": json.dumps(result, default=str),
+                        "tool_call_id": call_id,
+                        "content": _compact_tool_payload(result),
                     }
                 )
 
@@ -1100,16 +1202,9 @@ class LLMClient:
             )
 
         ref_date = (reference_date or date.today()).isoformat()
-        roster_parts = [
-            f"{p['canonical_name']} ({p['entity_type']})" if p.get("entity_type") else p["canonical_name"]
-            for p in people_roster
-        ]
-        roster_names = ", ".join(roster_parts) or "(none registered yet)"
-        user_line = f"\nCurrent user asking: {current_user}" if current_user else ""
-        tuning_block = _build_tuning_block(tuning)
-        capture_block = f"\n{CONVERSATIONAL_CAPTURE_PROMPT}" if allow_capture else ""
-        extra_prompt_block = f"\n{extra_system_prompt.strip()}" if extra_system_prompt.strip() else ""
-        active_tools = (RAG_TOOLS + CAPTURE_TOOLS if allow_capture else list(RAG_TOOLS)) + list(extra_tools or [])
+        active_tools = _sort_tools_deterministically(
+            (RAG_TOOLS + CAPTURE_TOOLS if allow_capture else list(RAG_TOOLS)) + list(extra_tools or [])
+        )
 
         effective_rounds = max(max_rounds, 5) if allow_capture else max_rounds
         if tuning and (tuning.get("deep_search") or (tuning.get("style") or "").lower() == "deep_search"):
@@ -1118,14 +1213,13 @@ class LLMClient:
         messages: list[dict[str, Any]] = [
             {
                 "role": "system",
-                "content": (
-                    f"{ASK_SYSTEM_PROMPT}"
-                    f"{capture_block}"
-                    f"{extra_prompt_block}\n\n"
-                    f"Today's date: {ref_date}"
-                    f"{user_line}\n"
-                    f"Core household directory: {roster_names}"
-                    f"{tuning_block}"
+                "content": _build_chat_system_prompt(
+                    allow_capture=allow_capture,
+                    people_roster=people_roster,
+                    ref_date=ref_date,
+                    current_user=current_user,
+                    tuning=tuning,
+                    extra_system_prompt=extra_system_prompt,
                 ),
             }
         ]
@@ -1209,6 +1303,7 @@ class LLMClient:
                 assistant_msg["content"] = "".join(content_parts)
             messages.append(assistant_msg)
 
+            parsed_batch: list[tuple[str, str, dict[str, Any]]] = []
             for tc in ordered_tcs:
                 fn_name = tc["function"]["name"]
                 try:
@@ -1221,13 +1316,15 @@ class LLMClient:
                     "tool": fn_name,
                     "label": friendly_tool_label(fn_name, args, extra_labels=extra_tool_labels),
                 }
-                exec_args = args if "__" in fn_name else rehydrate_value(args, turn_token_map)
-                result = tool_executor(fn_name, exec_args)
+                call_id = tc["id"] or f"call_{len(tool_calls_used)}"
+                parsed_batch.append((call_id, fn_name, args))
+
+            for call_id, _fn, _args, result in _execute_tool_calls_batch(parsed_batch, tool_executor, turn_token_map):
                 messages.append(
                     {
                         "role": "tool",
-                        "tool_call_id": tc["id"] or f"call_{len(tool_calls_used)}",
-                        "content": json.dumps(result, default=str),
+                        "tool_call_id": call_id,
+                        "content": _compact_tool_payload(result),
                     }
                 )
 
